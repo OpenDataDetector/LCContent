@@ -13,6 +13,9 @@
 #include "LCHelpers/SortingHelper.h"
 
 #include <list>
+#include <deque>
+#include <unordered_map>
+#include <vector>
 
 using namespace pandora;
 
@@ -376,18 +379,43 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(unsigned int pseudoLayer
 
     ClusterSet nearby_clusters;
 
-    while (!available_hits_in_layer.empty())
+    // ----- Worklist-based hit assignment: a metrics-equivalent fast replacement for the original
+    //       while(clustersModified) full re-scan, which re-evaluated EVERY remaining available hit on every
+    //       pass (O(passes x N_available)). Here a hit is (re)evaluated only when first queued or when a
+    //       neighbouring hit joins a cluster (so its set of nearby clusters can have changed), propagated via
+    //       the already-cached hitsToHitsLocal neighbours. The per-hit association decision and the
+    //       one-seed-at-a-time-with-convergence structure are unchanged, so the clustering matches the original
+    //       to within reconstruction tolerances while scaling with local hit density instead of N_hits^2. -----
+    std::unordered_map<const CaloHit*, unsigned int> hitToIndex;
+    for (unsigned int i = 0; i < relevantCaloHits.size(); ++i)
+        hitToIndex[relevantCaloHits[i]] = i;
+
+    std::vector<char> available(relevantCaloHits.size(), 0);
+    std::vector<char> inWorklist(relevantCaloHits.size(), 0);
+    std::deque<unsigned int> worklist;
+
+    for (std::list<unsigned>::const_iterator availIter = available_hits_in_layer.begin(), availIterEnd = available_hits_in_layer.end(); availIter != availIterEnd; ++availIter)
     {
-        bool clustersModified = true;
+        available[*availIter] = 1;
+        inWorklist[*availIter] = 1;
+        worklist.push_back(*availIter);
+    }
 
-        while (clustersModified)
+    unsigned int seedCursor = 0;
+
+    while (true)
+    {
+        while (!worklist.empty())
         {
-            clustersModified = false;
+            const unsigned int hitIndex = worklist.front();
+            worklist.pop_front();
+            inWorklist[hitIndex] = 0;
 
-            for (auto iter = available_hits_in_layer.begin(); iter != available_hits_in_layer.end();)
+            if (0 == available[hitIndex])
+                continue;
+
             {
-                // this his is assured to be usable by the lines above and algorithm course
-                const CaloHit *const pCaloHit = relevantCaloHits[*iter];
+                const CaloHit *const pCaloHit = relevantCaloHits[hitIndex];
 
                 const float pad_search_width = ((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pCaloHit->GetHitType()) <= FINE) ?
                     (m_sameLayerPadWidthsFine * pCaloHit->GetCellLengthScale()) :
@@ -486,30 +514,50 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(unsigned int pseudoLayer
                 {
                     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddToCluster(*this, pBestCluster, pCaloHit));
                     m_hitsToClusters.emplace(pCaloHit, pBestCluster);
-                    // remove this hit and advance to the next
-                    iter = available_hits_in_layer.erase(iter);
-                    clustersModified = true;
-                }
-                else
-                { // otherwise advance the iterator
-                    ++iter;
+                    available[hitIndex] = 0;
+
+                    // A neighbouring available hit may now associate (its nearby-cluster set just gained this hit's cluster)
+                    const auto neighbourRange = hitsToHitsLocal.equal_range(pCaloHit);
+                    for (auto neighbourIter = neighbourRange.first; neighbourIter != neighbourRange.second; ++neighbourIter)
+                    {
+                        const auto idxIter = hitToIndex.find(neighbourIter->second);
+                        if ((hitToIndex.end() != idxIter) && available[idxIter->second] && !inWorklist[idxIter->second])
+                        {
+                            inWorklist[idxIter->second] = 1;
+                            worklist.push_back(idxIter->second);
+                        }
+                    }
                 }
             }
         }
 
-        // If there is no cluster within the search radius, seed a new cluster with this hit
-        if (!available_hits_in_layer.empty())
+        // No further associations possible: seed a new cluster with the first remaining available hit (original order)
+        while ((seedCursor < relevantCaloHits.size()) && (0 == available[seedCursor]))
+            ++seedCursor;
+
+        if (seedCursor >= relevantCaloHits.size())
+            break;
+
+        available[seedCursor] = 0;
+        const CaloHit *const pSeedHit = relevantCaloHits[seedCursor];
+
+        const Cluster *pCluster = nullptr;
+        PandoraContentApi::Cluster::Parameters parameters;
+        parameters.m_caloHitList.push_back(pSeedHit);
+        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
+        clusterVector.push_back(pCluster);
+        m_hitsToClusters.emplace(pSeedHit, pCluster);
+
+        // Neighbours of the seed may now associate with the new cluster
+        const auto seedNeighbourRange = hitsToHitsLocal.equal_range(pSeedHit);
+        for (auto neighbourIter = seedNeighbourRange.first; neighbourIter != seedNeighbourRange.second; ++neighbourIter)
         {
-            unsigned index = *(available_hits_in_layer.begin());
-            available_hits_in_layer.pop_front();
-            const CaloHit *const  pCaloHit = relevantCaloHits[index];
-            // hit is assured to be valid
-            const Cluster *pCluster = nullptr;
-            PandoraContentApi::Cluster::Parameters parameters;
-            parameters.m_caloHitList.push_back(pCaloHit);
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
-            clusterVector.push_back(pCluster);
-            m_hitsToClusters.emplace(pCaloHit,pCluster);
+            const auto idxIter = hitToIndex.find(neighbourIter->second);
+            if ((hitToIndex.end() != idxIter) && available[idxIter->second] && !inWorklist[idxIter->second])
+            {
+                inWorklist[idxIter->second] = 1;
+                worklist.push_back(idxIter->second);
+            }
         }
     }
 
