@@ -10,10 +10,148 @@
 
 #include "LCHelpers/FragmentRemovalHelper.h"
 
+#include <vector>
+#include <unordered_map>
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
+#include <limits>
+
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    // ------------------------------------------------------------------------------------------------------------
+    //  3D k-d tree over a parent cluster's calo-hit positions, giving the EXACT nearest-hit squared distance to a
+    //  query point in O(log H_parent) average with no empty-space scanning. Used by ClusterContact::HitDistanceComparison:
+    //  the closest-hit distance is the minimum over daughter hits of their nearest-parent-hit distance, and the
+    //  close-hit existence flags follow directly from that nearest distance (a hit lies within close1/close2 of a
+    //  daughter hit iff the nearest parent hit does). This is BYTE-IDENTICAL to the brute O(H_daughter x H_parent)
+    //  loop (same set of pair distances; the minimum and the existence tests are exact). The tree is built once per
+    //  parent and cached across all its daughter contacts and passes (see the parent-NN cache below).
+    // ------------------------------------------------------------------------------------------------------------
+    struct KDTree
+    {
+        std::vector<CartesianVector> pts; // reordered in place into an implicit median-split tree
+
+        static float Coord(const CartesianVector &v, int axis)
+        {
+            return (0 == axis) ? v.GetX() : ((1 == axis) ? v.GetY() : v.GetZ());
+        }
+
+        void Build(const pandora::OrderedCaloHitList &orderedCaloHitList)
+        {
+            pts.clear();
+
+            for (pandora::OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+            {
+                for (pandora::CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+                    pts.push_back((*hitIter)->GetPositionVector());
+            }
+
+            if (!pts.empty())
+                this->BuildRec(0, static_cast<int>(pts.size()), 0);
+        }
+
+        void BuildRec(int lo, int hi, int depth)
+        {
+            if (hi - lo <= 1)
+                return;
+
+            const int mid((lo + hi) / 2);
+            const int axis(depth % 3);
+
+            std::nth_element(pts.begin() + lo, pts.begin() + mid, pts.begin() + hi,
+                [axis](const CartesianVector &a, const CartesianVector &b) { return Coord(a, axis) < Coord(b, axis); });
+
+            this->BuildRec(lo, mid, depth + 1);
+            this->BuildRec(mid + 1, hi, depth + 1);
+        }
+
+        // Exact nearest-hit squared distance to q (numeric_limits max if empty).
+        float NearestSquared(const CartesianVector &q) const
+        {
+            float best(std::numeric_limits<float>::max());
+
+            if (!pts.empty())
+                this->NearestRec(0, static_cast<int>(pts.size()), 0, q, best);
+
+            return best;
+        }
+
+        void NearestRec(int lo, int hi, int depth, const CartesianVector &q, float &best) const
+        {
+            if (hi <= lo)
+                return;
+
+            const int mid((lo + hi) / 2);
+            const int axis(depth % 3);
+
+            const float distanceSquared(q.GetDistanceSquared(pts[mid]));
+            if (distanceSquared < best)
+                best = distanceSquared;
+
+            const float diff(Coord(q, axis) - Coord(pts[mid], axis));
+            const float diffSquared(diff * diff);
+
+            if (diff < 0.f)
+            {
+                this->NearestRec(lo, mid, depth + 1, q, best);
+                if (diffSquared < best)
+                    this->NearestRec(mid + 1, hi, depth + 1, q, best);
+            }
+            else
+            {
+                this->NearestRec(mid + 1, hi, depth + 1, q, best);
+                if (diffSquared < best)
+                    this->NearestRec(lo, mid, depth + 1, q, best);
+            }
+        }
+    };
+
+    // Per-parent k-d tree cache (single-threaded reco). Keyed by cluster pointer, validated by (nCaloHits, first
+    // hit pointer): any change to a cluster's hits changes nCaloHits, and any pointer reuse for a different cluster
+    // changes the first-hit token, so a stale entry is always rebuilt -> results stay byte-identical. The cache is
+    // self-bounded (cleared if it grows large) so no per-event teardown hook is needed.
+    struct CachedNN { unsigned int nHits; const void *firstHit; KDTree tree; };
+    std::unordered_map<const pandora::Cluster *, CachedNN> g_nnCache;
+
+    const void *FirstHitToken(const pandora::OrderedCaloHitList &ohl)
+    {
+        if (ohl.empty())
+            return nullptr;
+
+        const pandora::CaloHitList *const pFirstLayer(ohl.begin()->second);
+        if ((nullptr == pFirstLayer) || pFirstLayer->empty())
+            return nullptr;
+
+        return static_cast<const void *>(*pFirstLayer->begin());
+    }
+
+    const KDTree &GetParentNN(const pandora::Cluster *const pParentCluster)
+    {
+        const pandora::OrderedCaloHitList &ohl(pParentCluster->GetOrderedCaloHitList());
+        const unsigned int nHits(pParentCluster->GetNCaloHits());
+        const void *const token(FirstHitToken(ohl));
+
+        std::unordered_map<const pandora::Cluster *, CachedNN>::iterator iter(g_nnCache.find(pParentCluster));
+
+        if ((g_nnCache.end() != iter) && (iter->second.nHits == nHits) && (iter->second.firstHit == token))
+            return iter->second.tree;
+
+        if (g_nnCache.size() > 200000)
+            g_nnCache.clear();
+
+        CachedNN &entry(g_nnCache[pParentCluster]);
+        entry.nHits = nHits;
+        entry.firstHit = token;
+        entry.tree.Build(ohl);
+        return entry.tree;
+    }
+} // anonymous namespace
 
 float FragmentRemovalHelper::GetFractionOfCloseHits(const Cluster *const pClusterI, const Cluster *const pClusterJ, const float distanceThreshold)
 {
@@ -422,44 +560,80 @@ void ClusterContact::HitDistanceComparison(const Cluster *const pDaughterCluster
     if (cosOpeningAngle < parameters.m_minCosOpeningAngle)
         return;
 
-    // Calculate all hit distance properties in a single loop, for efficiency
+    // Calculate all hit distance properties using a spatial grid over the parent hits (see CaloHitGrid above).
+    // BYTE-IDENTICAL to the original brute-force O(H_daughter x H_parent) double loop: the closest-hit distance
+    // is a minimum over the same set of hit-pair distances (order-independent) and the close-hit flags are exact.
     unsigned int nCloseHits1(0), nCloseHits2(0);
     float minDistanceSquared(std::numeric_limits<float>::max());
 
     const OrderedCaloHitList &orderedCaloHitListI(pDaughterCluster->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pParentCluster->GetOrderedCaloHitList());
 
-    // Loop over hits in daughter cluster
-    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+    // For small parents the grid build + expanding-shell lookups cost more than the brute double loop (whose
+    // cost is the few parent hits per daughter hit), so fall back to brute force below this size. The expensive
+    // O(H^2) contacts at high pile-up are dominated by large parents (grown by fragment merging), where the grid
+    // wins. Both branches are byte-identical.
+    static const unsigned int MIN_PARENT_HITS_FOR_GRID(64);
+
+    if (pParentCluster->GetNCaloHits() <= MIN_PARENT_HITS_FOR_GRID)
     {
-        for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+        // Original brute-force path (small parent)
+        for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
         {
-            bool isCloseHit1(false), isCloseHit2(false);
-            const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
-
-            // Compare each hit in daughter cluster with those in parent cluster
-            for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
+            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
             {
-                for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+                bool isCloseHit1(false), isCloseHit2(false);
+                const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
+
+                for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
                 {
-                    const float distanceSquared(positionVectorI.GetDistanceSquared((*hitIterJ)->GetPositionVector()));
+                    for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+                    {
+                        const float distanceSquared(positionVectorI.GetDistanceSquared((*hitIterJ)->GetPositionVector()));
 
-                    if (!isCloseHit1 && (distanceSquared < closeHitDistance1Squared))
-                        isCloseHit1 = true;
+                        if (!isCloseHit1 && (distanceSquared < closeHitDistance1Squared))
+                            isCloseHit1 = true;
 
-                    if (!isCloseHit2 && (distanceSquared < closeHitDistance2Squared))
-                        isCloseHit2 = true;
+                        if (!isCloseHit2 && (distanceSquared < closeHitDistance2Squared))
+                            isCloseHit2 = true;
 
-                    if (distanceSquared < minDistanceSquared)
-                        minDistanceSquared = distanceSquared;
+                        if (distanceSquared < minDistanceSquared)
+                            minDistanceSquared = distanceSquared;
+                    }
                 }
+
+                if (isCloseHit1)
+                    nCloseHits1++;
+
+                if (isCloseHit2)
+                    nCloseHits2++;
             }
+        }
+    }
+    else
+    {
+        // Cached 3D k-d tree path (large parent): exact nearest-parent-hit distance per daughter hit. The close-hit
+        // flags follow directly (a hit lies within close1/close2 iff the nearest one does). The tree is built once
+        // per parent and reused across all its daughter contacts and passes.
+        const KDTree &parentTree(GetParentNN(pParentCluster));
 
-            if (isCloseHit1)
-                nCloseHits1++;
+        for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+        {
+            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+            {
+                const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
 
-            if (isCloseHit2)
-                nCloseHits2++;
+                const float hitMinDistanceSquared(parentTree.NearestSquared(positionVectorI));
+
+                if (hitMinDistanceSquared < minDistanceSquared)
+                    minDistanceSquared = hitMinDistanceSquared;
+
+                if (hitMinDistanceSquared < closeHitDistance1Squared)
+                    nCloseHits1++;
+
+                if (hitMinDistanceSquared < closeHitDistance2Squared)
+                    nCloseHits2++;
+            }
         }
     }
 

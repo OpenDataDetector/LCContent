@@ -81,8 +81,22 @@ public:
         float &centroidDistance);
 
     /**
+     *  @brief  Get a bounding sphere for a cluster: the geometric centre of its calo hits and the distance to
+     *          the furthest hit. Every hit lies within @p radius of the returned centre, so for two clusters the
+     *          closest possible hit-to-hit (or centroid-to-centroid) separation is at least
+     *          (centre separation - radiusA - radiusB). Used to cheaply pre-reject distant cluster pairs that
+     *          cannot satisfy a maximum-distance association cut, without an identical-result change.
+     *
+     *  @param  pCluster address of the cluster
+     *  @param  radius to receive the enclosing radius
+     *
+     *  @return the geometric centre of the cluster's calo hits
+     */
+    static pandora::CartesianVector GetClusterBoundingSphere(const pandora::Cluster *const pCluster, float &radius);
+
+    /**
      *  @brief  Get the closest distance between same layer centroid positions in two overlapping clusters
-     * 
+     *
      *  @param  pClusterI address of the first cluster
      *  @param  pClusterJ address of the second cluster
      *  @param  intraLayerDistance to receive the closest intra layer distance

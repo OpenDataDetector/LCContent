@@ -190,6 +190,52 @@ StatusCode ClusterHelper::GetDistanceToClosestCentroid(const Cluster *const pClu
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+CartesianVector ClusterHelper::GetClusterBoundingSphere(const Cluster *const pCluster, float &radius)
+{
+    const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
+
+    float sumX(0.f), sumY(0.f), sumZ(0.f);
+    unsigned int nHits(0);
+
+    for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+    {
+        for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+        {
+            const CartesianVector &position((*hitIter)->GetPositionVector());
+            sumX += position.GetX();
+            sumY += position.GetY();
+            sumZ += position.GetZ();
+            ++nHits;
+        }
+    }
+
+    if (0 == nHits)
+    {
+        radius = 0.f;
+        return pCluster->GetCentroid(pCluster->GetInnerPseudoLayer());
+    }
+
+    const CartesianVector centre(sumX / nHits, sumY / nHits, sumZ / nHits);
+
+    float maxDistanceSquared(0.f);
+
+    for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+    {
+        for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+        {
+            const float distanceSquared(centre.GetDistanceSquared((*hitIter)->GetPositionVector()));
+
+            if (distanceSquared > maxDistanceSquared)
+                maxDistanceSquared = distanceSquared;
+        }
+    }
+
+    radius = std::sqrt(maxDistanceSquared);
+    return centre;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 StatusCode ClusterHelper::GetClosestIntraLayerDistance(const Cluster *const pClusterI, const Cluster *const pClusterJ, float &intraLayerDistance)
 {
     // Return if clusters do not overlap
