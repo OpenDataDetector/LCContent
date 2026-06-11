@@ -15,11 +15,92 @@
 #include "LCHelpers/SortingHelper.h"
 
 #include <cstdlib>
+#include <cmath>
+#include <vector>
+#include <unordered_map>
+#include <utility>
 
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    // ---- cross-pass contact cache (BYTE-IDENTICAL) — see NeutralFragmentRemovalAlgorithm.cc for rationale.
+    // Reuses a (daughter,parent) ChargedClusterContact whenever both clusters' GetNCaloHits is unchanged, skipping
+    // the redundant HitDistanceComparison reconstruction across passes. Cleared at the start of each Run().
+    struct MfrCacheEntry { unsigned int dNH; unsigned int pNH; bool passed; std::vector<ChargedClusterContact> contact; };
+    struct MfrKeyHash
+    {
+        std::size_t operator()(const std::pair<const Cluster *, const Cluster *> &k) const
+        {
+            return (std::hash<const void *>()(k.first) * 1099511628211ULL) ^ std::hash<const void *>()(k.second);
+        }
+    };
+    std::unordered_map<std::pair<const Cluster *, const Cluster *>, MfrCacheEntry, MfrKeyHash> g_mfr_contactCache;
+
+    /**
+     *  @brief  Bounding sphere (geometric centre of a cluster's hits + enclosing radius), used to cheaply
+     *          pre-reject cluster pairs that cannot be in contact. See GetChargedClusterContactMap.
+     */
+    struct ClusterBoundingSphere
+    {
+        const Cluster  *pCluster;   ///< the cluster
+        CartesianVector centre;     ///< geometric centre of its calo hits
+        float           radius;     ///< distance from the centre to the furthest hit
+    };
+
+    /**
+     *  @brief  Compute the bounding sphere of a cluster: the geometric mean of all its calo-hit positions
+     *          and the distance to the furthest hit. Every hit therefore lies within @p radius of the
+     *          returned centre, so for two clusters the closest possible hit-to-hit separation is at least
+     *          (centre separation - radiusA - radiusB).
+     */
+    CartesianVector GetClusterBoundingSphere(const Cluster *const pCluster, float &radius)
+    {
+        const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
+
+        float sumX(0.f), sumY(0.f), sumZ(0.f);
+        unsigned int nHits(0);
+
+        for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+        {
+            for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+            {
+                const CartesianVector &position((*hitIter)->GetPositionVector());
+                sumX += position.GetX();
+                sumY += position.GetY();
+                sumZ += position.GetZ();
+                ++nHits;
+            }
+        }
+
+        if (0 == nHits)
+        {
+            radius = 0.f;
+            return pCluster->GetCentroid(pCluster->GetInnerPseudoLayer());
+        }
+
+        const CartesianVector centre(sumX / nHits, sumY / nHits, sumZ / nHits);
+
+        float maxDistanceSquared(0.f);
+
+        for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+        {
+            for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+            {
+                const float distanceSquared(centre.GetDistanceSquared((*hitIter)->GetPositionVector()));
+
+                if (distanceSquared > maxDistanceSquared)
+                    maxDistanceSquared = distanceSquared;
+            }
+        }
+
+        radius = std::sqrt(maxDistanceSquared);
+        return centre;
+    }
+}
 
 MainFragmentRemovalAlgorithm::MainFragmentRemovalAlgorithm() :
     m_minDaughterCaloHits(5),
@@ -120,6 +201,8 @@ MainFragmentRemovalAlgorithm::MainFragmentRemovalAlgorithm() :
 
 StatusCode MainFragmentRemovalAlgorithm::Run()
 {
+    g_mfr_contactCache.clear();
+
     bool isFirstPass(true), shouldRecalculate(true);
 
     ClusterSet affectedClusters;
@@ -173,6 +256,27 @@ StatusCode MainFragmentRemovalAlgorithm::GetChargedClusterContactMap(bool &isFir
         }
     }
 
+    // Pre-compute bounding spheres of candidate parent clusters (those with an associated track). A cluster
+    // contact can only pass PassesClusterContactCuts if the closest hit-to-hit distance is below
+    // m_contactCutMaxDistance, so a daughter/parent pair whose bounding spheres are separated by more than
+    // that distance is guaranteed to fail and can be skipped without the expensive per-hit ClusterContact
+    // computation. This turns the otherwise O(N_clusters^2) contact search into one that scales with local
+    // cluster density, while producing an identical contact map. Parents are gathered in clusterList order so
+    // the resulting contacts are stored in exactly the same order as the original nested-loop implementation.
+    std::vector<ClusterBoundingSphere> parentBoundingSpheres;
+
+    for (ClusterList::const_iterator iter = clusterList.begin(), iterEnd = clusterList.end(); iter != iterEnd; ++iter)
+    {
+        const Cluster *const pCluster = *iter;
+
+        if (pCluster->GetAssociatedTrackList().empty())
+            continue;
+
+        float radius(0.f);
+        const CartesianVector centre(GetClusterBoundingSphere(pCluster, radius));
+        parentBoundingSpheres.push_back(ClusterBoundingSphere{pCluster, centre, radius});
+    }
+
     // Create cluster contacts
     for (ClusterList::const_iterator iterI = clusterList.begin(), iterIEnd = clusterList.end(); iterI != iterIEnd; ++iterI)
     {
@@ -197,21 +301,51 @@ StatusCode MainFragmentRemovalAlgorithm::GetChargedClusterContactMap(bool &isFir
         if ((pDaughterCluster->GetNCaloHits() < m_minDaughterCaloHits) || (pDaughterCluster->GetHadronicEnergy() < m_minDaughterHadronicEnergy))
             continue;
 
+        float daughterRadius(0.f);
+        const CartesianVector daughterCentre(GetClusterBoundingSphere(pDaughterCluster, daughterRadius));
+
         // Calculate the cluster contact information
-        for (ClusterList::const_iterator iterJ = clusterList.begin(), iterJEnd = clusterList.end(); iterJ != iterJEnd; ++iterJ)
+        const unsigned int daughterNCaloHits(pDaughterCluster->GetNCaloHits());
+        for (std::vector<ClusterBoundingSphere>::const_iterator iterJ = parentBoundingSpheres.begin(), iterJEnd = parentBoundingSpheres.end(); iterJ != iterJEnd; ++iterJ)
         {
-            const Cluster *const pParentCluster = *iterJ;
+            const Cluster *const pParentCluster = iterJ->pCluster;
 
             if (pDaughterCluster == pParentCluster)
                 continue;
 
-            if (pParentCluster->GetAssociatedTrackList().empty())
+            // Bounding-sphere pre-selection: the closest hit-to-hit distance is at least this separation, so
+            // if it already exceeds the contact-cut max distance the pair cannot pass PassesClusterContactCuts.
+            const float centreSeparation(std::sqrt(daughterCentre.GetDistanceSquared(iterJ->centre)));
+
+            if ((centreSeparation - daughterRadius - iterJ->radius) > m_contactCutMaxDistance)
                 continue;
 
-            const ChargedClusterContact chargedClusterContact(this->GetPandora(), pDaughterCluster, pParentCluster, m_contactParameters);
+            // Cross-pass cache: reuse the contact when neither cluster's hit content changed since it was last
+            // computed (identical inputs -> identical contact, same order). Byte-identical.
+            const std::pair<const Cluster *, const Cluster *> contactKey(pDaughterCluster, pParentCluster);
+            const unsigned int parentNCaloHits(pParentCluster->GetNCaloHits());
+            const std::unordered_map<std::pair<const Cluster *, const Cluster *>, MfrCacheEntry, MfrKeyHash>::iterator cacheIter(g_mfr_contactCache.find(contactKey));
 
-            if (this->PassesClusterContactCuts(chargedClusterContact))
+            if ((g_mfr_contactCache.end() != cacheIter) && (cacheIter->second.dNH == daughterNCaloHits) && (cacheIter->second.pNH == parentNCaloHits))
             {
+                if (cacheIter->second.passed)
+                    chargedClusterContactMap[pDaughterCluster].push_back(cacheIter->second.contact.front());
+
+                continue;
+            }
+
+            const ChargedClusterContact chargedClusterContact(this->GetPandora(), pDaughterCluster, pParentCluster, m_contactParameters);
+            const bool passed(this->PassesClusterContactCuts(chargedClusterContact));
+
+            MfrCacheEntry &cacheEntry(g_mfr_contactCache[contactKey]);
+            cacheEntry.dNH = daughterNCaloHits;
+            cacheEntry.pNH = parentNCaloHits;
+            cacheEntry.passed = passed;
+            cacheEntry.contact.clear();
+
+            if (passed)
+            {
+                cacheEntry.contact.push_back(chargedClusterContact);
                 chargedClusterContactMap[pDaughterCluster].push_back(chargedClusterContact);
             }
         }
