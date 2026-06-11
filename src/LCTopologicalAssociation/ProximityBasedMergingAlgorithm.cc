@@ -14,6 +14,10 @@
 
 #include "LCTopologicalAssociation/ProximityBasedMergingAlgorithm.h"
 
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+
 using namespace pandora;
 
 namespace lc_content
@@ -63,6 +67,22 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
+    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. The generic distance used to
+    // identify a merge is the perpendicular hit separation, gated by a parallel separation below m_maxParallelDistance,
+    // so any qualifying hit pair is within sqrt(m_maxGenericDistance^2 + m_maxParallelDistance^2) of each other.
+    // A pair whose bounding spheres are further apart than that cannot produce such a hit pair and is skipped without
+    // the expensive GetGenericDistanceBetweenClusters computation. The result is identical; merges recompute the
+    // affected sphere to stay exact.
+    const float maxBoundingSeparation(std::sqrt(m_maxGenericDistance * m_maxGenericDistance + m_maxParallelDistance * m_maxParallelDistance));
+
+    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
+    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    {
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
+        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+    }
+
     // Examine pairs of clusters to evaluate merging suitability. Begin by comparing clusters in highest layers with those in lowest layers.
     for (ClusterVector::reverse_iterator iterI = clusterVector.rbegin(), iterIEnd = clusterVector.rend(); iterI != iterIEnd; ++iterI)
     {
@@ -81,6 +101,8 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
         const unsigned int daughterOuterLayer(pDaughterCluster->GetOuterPseudoLayer());
         const float daughterHadronicEnergy(pDaughterCluster->GetHadronicEnergy());
+
+        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
 
         const Cluster *pBestParentCluster(NULL);
         float bestParentHadronicEnergy(0.);
@@ -138,6 +160,15 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
                     continue;
             }
 
+            // Bounding-sphere pre-selection: a qualifying generic distance requires a hit pair within
+            // maxBoundingSeparation of each other, so pairs whose bounding spheres are further apart cannot merge and
+            // are skipped before the expensive GetGenericDistanceBetweenClusters computation. (Placed after the
+            // preceding energy-consistency check so the algorithm's control flow is byte-for-byte unchanged.)
+            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
+
+            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > maxBoundingSeparation)
+                continue;
+
             // Identify the best parent cluster candidate, which has the smallest generic distance
             float genericDistance(std::numeric_limits<float>::max());
             const unsigned int startLayer(daughterInnerLayer);
@@ -172,6 +203,13 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             *iterI = NULL;
+
+            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
+            float updatedRadius(0.f);
+            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
+            boundingSpheres.erase(pBestParentCluster);
+            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
+            boundingSpheres.erase(pDaughterCluster);
         }
     }
 

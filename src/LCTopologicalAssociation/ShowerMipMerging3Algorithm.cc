@@ -13,6 +13,10 @@
 
 #include "LCTopologicalAssociation/ShowerMipMerging3Algorithm.h"
 
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+
 using namespace pandora;
 
 namespace lc_content
@@ -41,6 +45,18 @@ StatusCode ShowerMipMerging3Algorithm::Run()
 
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
+
+    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. A pair can only pass the
+    // cluster-approach cut (m_maxClusterApproach) if its bounding spheres are no further apart than that distance,
+    // so distant pairs are skipped without the expensive GetDistanceToClosestHit / fit-projection computation.
+    // The result is identical; when a merge grows a cluster, its sphere is recomputed to stay exact.
+    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
+    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    {
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
+        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+    }
 
     // Loop over possible mip-stub daughter clusters
     for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
@@ -74,6 +90,8 @@ StatusCode ShowerMipMerging3Algorithm::Run()
 
         const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
 
+        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
+
         // Find the closest plausible parent cluster, with the smallest cluster approach distance
         for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
         {
@@ -90,6 +108,13 @@ StatusCode ShowerMipMerging3Algorithm::Run()
             const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
 
             if (daughterInnerLayer < parentOuterLayer)
+                continue;
+
+            // Bounding-sphere pre-selection: the closest hit-to-hit distance is at least this separation, so if it
+            // already exceeds the cluster-approach cut the pair cannot pass and is skipped before the expensive computation.
+            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
+
+            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > m_maxClusterApproach)
                 continue;
 
             // Cluster approach is the smallest distance between a hit in daughter cluster and a hit in parent cluster
@@ -118,6 +143,13 @@ StatusCode ShowerMipMerging3Algorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             *iterI = NULL;
+
+            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
+            float updatedRadius(0.f);
+            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
+            boundingSpheres.erase(pBestParentCluster);
+            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
+            boundingSpheres.erase(pDaughterCluster);
         }
     }
 

@@ -8,11 +8,15 @@
 
 #include "Pandora/AlgorithmHeaders.h"
 
+#include "LCHelpers/ClusterHelper.h"
 #include "LCHelpers/SortingHelper.h"
 
 #include "LCTopologicalAssociation/IsolatedHitMergingAlgorithm.h"
 
 #include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <utility>
 
 using namespace pandora;
 
@@ -64,6 +68,19 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
     ClusterVector clusterVector(clusterList.begin(), clusterList.end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
+    // Pre-compute cluster bounding spheres so the per-hit O(N_clusters) GetDistanceToHit scans below can skip
+    // clusters too far to recombine. GetDistanceToHit returns the closest hit-to-layer-centroid distance, which
+    // is at least (|hit - cluster centre| - cluster radius); if that already exceeds m_maxRecombinationDistance
+    // the cluster cannot host the hit and is skipped before the expensive per-layer scan. AddIsolatedToCluster
+    // does not change a cluster's ordered (non-isolated) hit list, so the spheres stay valid throughout - the
+    // result is identical.
+    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
+    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    {
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
+        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+    }
 
     // FIRST PART - find "small" clusters, below threshold number of calo hits, delete them and associate hits with other clusters
     for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
@@ -107,6 +124,13 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                 if (pNewHostCluster->GetNCaloHits() < nCaloHits)
                     continue;
 
+                // Bounding-sphere pre-selection: the closest hit-to-layer-centroid distance is at least this, so
+                // if it already exceeds the recombination cut the cluster cannot host the hit and is skipped.
+                const std::pair<CartesianVector, float> &hostSphere(boundingSpheres.at(pNewHostCluster));
+
+                if ((std::sqrt(pCaloHit->GetPositionVector().GetDistanceSquared(hostSphere.first)) - hostSphere.second) > m_maxRecombinationDistance)
+                    continue;
+
                 const float distance(this->GetDistanceToHit(pNewHostCluster, pCaloHit));
                 const float hostClusterEnergy(pNewHostCluster->GetHadronicEnergy());
 
@@ -148,6 +172,12 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
             const Cluster *const pCluster = *iterJ;
 
             if (NULL == pCluster)
+                continue;
+
+            // Bounding-sphere pre-selection (see FIRST PART): skip clusters too far to host this isolated hit.
+            const std::pair<CartesianVector, float> &hostSphere(boundingSpheres.at(pCluster));
+
+            if ((std::sqrt(pCaloHit->GetPositionVector().GetDistanceSquared(hostSphere.first)) - hostSphere.second) > m_maxRecombinationDistance)
                 continue;
 
             const float distance(this->GetDistanceToHit(pCluster, pCaloHit));

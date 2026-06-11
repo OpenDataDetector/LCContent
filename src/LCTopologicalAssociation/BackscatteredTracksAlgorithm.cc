@@ -13,6 +13,10 @@
 
 #include "LCTopologicalAssociation/BackscatteredTracksAlgorithm.h"
 
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+
 using namespace pandora;
 
 namespace lc_content
@@ -47,6 +51,18 @@ StatusCode BackscatteredTracksAlgorithm::Run()
 
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
+    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. A pair can only pass the
+    // centroid-distance cut (m_maxCentroidDistance) if its bounding spheres are no further apart than that
+    // distance, so distant pairs are skipped without the expensive GetDistanceToClosestCentroid / fit-projection
+    // computation. The result is identical; when a merge grows a cluster, its sphere is recomputed to stay exact.
+    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
+    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    {
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
+        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+    }
+
     // Loop over candidate daughter/parent cluster combinations
     for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
     {
@@ -74,6 +90,8 @@ StatusCode BackscatteredTracksAlgorithm::Run()
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitLayers(pDaughterCluster, daughterInnerLayer, daughterOuterFitLayer, daughterClusterFitResult))
             continue;
 
+        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
+
         const Cluster *pBestParentCluster(NULL);
         float bestParentClusterEnergy(0.);
         float minFitDistanceToClosestHit(m_maxFitDistanceToClosestHit);
@@ -91,6 +109,13 @@ StatusCode BackscatteredTracksAlgorithm::Run()
                 continue;
 
             if ((pParentCluster->GetOuterPseudoLayer() <= daughterOuterLayer) || (pParentCluster->GetInnerPseudoLayer() >= daughterOuterLayer))
+                continue;
+
+            // Bounding-sphere pre-selection: the closest same-layer centroid distance is at least this separation,
+            // so if it already exceeds the cut the pair cannot pass and is skipped before the expensive computation.
+            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
+
+            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > m_maxCentroidDistance)
                 continue;
 
             // Cut on the closest approach within a layer between parent cluster candidate and the daughter cluster
@@ -123,6 +148,13 @@ StatusCode BackscatteredTracksAlgorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             *iterI = NULL;
+
+            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
+            float updatedRadius(0.f);
+            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
+            boundingSpheres.erase(pBestParentCluster);
+            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
+            boundingSpheres.erase(pDaughterCluster);
         }
     }
 
