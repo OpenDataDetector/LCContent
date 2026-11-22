@@ -42,7 +42,7 @@ private:
     typedef KDTreeNodeInfoT<const pandora::CaloHit*, 3> HitKDNode3D;
     typedef std::unordered_map<const pandora::ClusterList *, std::string> ClusterListToNameMap;
     typedef std::unordered_map<const pandora::CaloHit*, int> HitToClusterMap;
-    typedef std::unordered_multimap<const pandora::CaloHit*, const pandora::CaloHit*> HitsToHitsCacheMap;
+    typedef std::unordered_map<const pandora::CaloHit*, float> HitsToHitsCacheMap;  // first search radius per hit
 
     pandora::StatusCode Run();
 

@@ -220,25 +220,20 @@ int SoftClusterMergingAlgorithm::FindBestParentCluster(const ClusterVector &clus
         const CartesianVector &positionVectorI(pCaloHitI->GetPositionVector());
         CaloHitList nearby_hits;
 
-        if (m_hitsToHitsCacheMap->count(pCaloHitI))
-        {
-            const auto range = m_hitsToHitsCacheMap->equal_range(pCaloHitI);
+        // Cache only the radius of the first non-empty search per hit, not the neighbour list (which held
+        // ~4-6 GB per PU200 event). The kd-tree is fixed within a Run, so repeating that search returns the
+        // same set as the original cache; nearby_hits is sorted below.
+        const auto radiusIter = m_hitsToHitsCacheMap->find(pCaloHitI);
+        const float hitSearchDistance((m_hitsToHitsCacheMap->end() != radiusIter) ? radiusIter->second : searchDistance);
+        KDTreeCube searchRegionHits = build_3d_kd_search_region(pCaloHitI, hitSearchDistance, hitSearchDistance, hitSearchDistance);
+        std::vector<HitKDNode3D> found;
+        m_hitsKdTree3D->search(searchRegionHits, found);
 
-            for (auto rangeIter = range.first; rangeIter != range.second; ++rangeIter)
-                nearby_hits.push_back(rangeIter->second);
-        }
-        else
-        {
-            KDTreeCube searchRegionHits = build_3d_kd_search_region(pCaloHitI, searchDistance, searchDistance, searchDistance);
-            std::vector<HitKDNode3D> found;
-            m_hitsKdTree3D->search(searchRegionHits, found);
+        if (!found.empty() && (m_hitsToHitsCacheMap->end() == radiusIter))
+            m_hitsToHitsCacheMap->emplace(pCaloHitI, searchDistance);
 
-            for (const auto &hit : found)
-            {
-                m_hitsToHitsCacheMap->emplace(pCaloHitI, hit.data);
-                nearby_hits.push_back(hit.data);
-            }
-        }
+        for (const auto &hit : found)
+            nearby_hits.push_back(hit.data);
 
         nearby_hits.sort(PointerLessThan<CaloHit>());
 
