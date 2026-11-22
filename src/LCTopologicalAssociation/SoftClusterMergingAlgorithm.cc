@@ -17,6 +17,8 @@
 #include "LCUtility/QuickUnion.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 using namespace pandora;
 
@@ -39,10 +41,7 @@ SoftClusterMergingAlgorithm::SoftClusterMergingAlgorithm() :
     m_closestDistanceCut2(250.f),
     m_innerLayerCut2(40),
     m_maxClusterDistanceFine(100.f),
-    m_maxClusterDistanceCoarse(250.f),
-    m_hitsToHitsCacheMap(new HitsToHitsCacheMap),
-    m_hitNodes3D(new std::vector<HitKDNode3D>),
-    m_hitsKdTree3D(new HitKDTree3D)
+    m_maxClusterDistanceCoarse(250.f)
 {
 }
 
@@ -50,9 +49,6 @@ SoftClusterMergingAlgorithm::SoftClusterMergingAlgorithm() :
 
 SoftClusterMergingAlgorithm::~SoftClusterMergingAlgorithm()
 {
-    delete m_hitsToHitsCacheMap;
-    delete m_hitNodes3D;
-    delete m_hitsKdTree3D;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -65,32 +61,198 @@ StatusCode SoftClusterMergingAlgorithm::Run()
 
     ClusterVector clusterVector(clusterList.begin(), clusterList.end());
     std::sort(clusterVector.begin(), clusterVector.end(), lc_content::SortingHelper::SortClustersByInnerLayer);
-    QuickUnion quickUnion(clusterVector.size());
 
-    CaloHitList fullCaloHitList;
-    HitToClusterMap hitToClusterMap;
-    this->GetInputCaloHits(clusterVector, fullCaloHitList, hitToClusterMap);
-    this->InitializeKDTree(&fullCaloHitList);
+    const unsigned int nClusters(static_cast<unsigned int>(clusterVector.size()));
+    if (0 == nClusters)
+        return STATUS_CODE_SUCCESS;
 
-    int index(-1);
+    QuickUnion quickUnion(nClusters);
 
-    for (const Cluster *const pDaughterCluster : clusterVector)
+    // Pre-size flat hit structures across all input clusters
+    size_t totalHits(0);
+    std::vector<uint8_t> canBeParent(nClusters, 0);
+    for (unsigned int c = 0; c < nClusters; ++c)
     {
-        ++index;
+        const Cluster *const pCluster(clusterVector[c]);
+        const unsigned int nHits(pCluster->GetNCaloHits());
+        totalHits += nHits;
+        canBeParent[c] = ((!(pCluster->GetHadronicEnergy() < m_minClusterHadEnergy)) && (nHits > m_maxHitsInSoftCluster)) ? 1 : 0;
+    }
+
+    if (0 == totalHits)
+        return STATUS_CODE_SUCCESS;
+
+    std::vector<const CaloHit *> allHits;
+    allHits.reserve(totalHits);
+    std::vector<uint32_t> hitToOrigCluster;
+    hitToOrigCluster.reserve(totalHits);
+    std::vector<std::vector<uint32_t> > clusterHitIndices(nClusters);
+    std::vector<HitIndexKDNode3D> hitNodes;
+    hitNodes.reserve(totalHits);
+
+    std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
+
+    for (unsigned int c = 0; c < nClusters; ++c)
+    {
+        const Cluster *const pCluster(clusterVector[c]);
+        std::vector<uint32_t> &cHits(clusterHitIndices[c]);
+        cHits.reserve(pCluster->GetNCaloHits());
+
+        const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+        for (OrderedCaloHitList::const_iterator lIter = ohl.begin(), lIterEnd = ohl.end(); lIter != lIterEnd; ++lIter)
+        {
+            for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
+            {
+                const CaloHit *const pCaloHit(*hIter);
+                const uint32_t hitIdx(static_cast<uint32_t>(allHits.size()));
+                allHits.push_back(pCaloHit);
+                hitToOrigCluster.push_back(c);
+                cHits.push_back(hitIdx);
+
+                const CartesianVector &pos(pCaloHit->GetPositionVector());
+                hitNodes.emplace_back(hitIdx, pos.GetX(), pos.GetY(), pos.GetZ());
+
+                if (0 == hitIdx)
+                {
+                    minpos[0] = pos.GetX(); minpos[1] = pos.GetY(); minpos[2] = pos.GetZ();
+                    maxpos[0] = pos.GetX(); maxpos[1] = pos.GetY(); maxpos[2] = pos.GetZ();
+                }
+                else
+                {
+                    minpos[0] = std::min(pos.GetX(), minpos[0]);
+                    minpos[1] = std::min(pos.GetY(), minpos[1]);
+                    minpos[2] = std::min(pos.GetZ(), minpos[2]);
+                    maxpos[0] = std::max(pos.GetX(), maxpos[0]);
+                    maxpos[1] = std::max(pos.GetY(), maxpos[1]);
+                    maxpos[2] = std::max(pos.GetZ(), maxpos[2]);
+                }
+            }
+        }
+    }
+
+    HitIndexKDTree3D hitsKdTree3D;
+    const KDTreeCube hitsBoundingRegion3D(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2], maxpos[2]);
+    hitsKdTree3D.build(hitNodes, hitsBoundingRegion3D);
+    std::vector<HitIndexKDNode3D>().swap(hitNodes);
+
+    std::vector<float> firstSearchRadius(allHits.size(), -1.f);
+
+    signed char isFineGranularity[16];
+    for (unsigned int i = 0; i < 16u; ++i)
+        isFineGranularity[i] = -1;
+    const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
+
+    for (unsigned int index = 0; index < nClusters; ++index)
+    {
+        const Cluster *const pDaughterCluster(clusterVector[index]);
 
         if (!this->IsSoftCluster(pDaughterCluster))
             continue;
 
-        CaloHitList theseHits;
-        pDaughterCluster->GetOrderedCaloHitList().FillCaloHitList(theseHits);
-
-        float closestDistance(std::numeric_limits<float>::max());
-        const int parentIndex(this->FindBestParentCluster(clusterVector, hitToClusterMap, quickUnion, pDaughterCluster, theseHits, closestDistance));
-
-        if ((parentIndex >= 0) && this->CanMergeSoftCluster(pDaughterCluster, closestDistance))
+        const HitType outerHitType(pDaughterCluster->GetOuterLayerHitType());
+        const unsigned int htIdx(static_cast<unsigned int>(outerHitType));
+        bool isOuterFine(false);
+        if (htIdx < 16u)
         {
-            this->MergeClusters(clusterVector.at(parentIndex), pDaughterCluster, clusterListToNameMap);
-            quickUnion.Unite(index, parentIndex);
+            if (isFineGranularity[htIdx] < 0)
+                isFineGranularity[htIdx] = (pGeometry->GetHitTypeGranularity(outerHitType) <= FINE) ? 1 : 0;
+            isOuterFine = (isFineGranularity[htIdx] != 0);
+        }
+        else
+        {
+            isOuterFine = (pGeometry->GetHitTypeGranularity(outerHitType) <= FINE);
+        }
+
+        const float searchDistance(isOuterFine ? m_maxClusterDistanceFine : m_maxClusterDistanceCoarse);
+        const float maxAcceptDist(this->GetMaxAcceptableDistance(pDaughterCluster, searchDistance));
+        const float maxAcceptDistWithSlack(maxAcceptDist * 1.0001f + 1e-2f);
+        const float maxAcceptDistSq(maxAcceptDistWithSlack * maxAcceptDistWithSlack);
+
+        int bestParentIndex(-1);
+        float bestParentClusterEnergy(0.f);
+        float minDistanceSquared(std::numeric_limits<float>::max());
+        float currentMaxDist2Limit(maxAcceptDistSq);
+
+        const std::vector<uint32_t> &daughterHitIndices(clusterHitIndices[index]);
+
+        for (size_t di = 0, diEnd = daughterHitIndices.size(); di < diEnd; ++di)
+        {
+            const uint32_t hitIdxI(daughterHitIndices[di]);
+            const CaloHit *const pCaloHitI(allHits[hitIdxI]);
+            const CartesianVector &positionVectorI(pCaloHitI->GetPositionVector());
+
+            float hitSearchDistance(firstSearchRadius[hitIdxI]);
+            if (hitSearchDistance < 0.f)
+            {
+                hitSearchDistance = searchDistance;
+                firstSearchRadius[hitIdxI] = searchDistance;
+            }
+
+            const KDTreeCube searchRegionHits(build_3d_kd_search_region(positionVectorI, hitSearchDistance, hitSearchDistance, hitSearchDistance));
+            const float queryPt[3] = { positionVectorI.GetX(), positionVectorI.GetY(), positionVectorI.GetZ() };
+            const CaloHit *bestHitForThisI(NULL);
+
+            hitsKdTree3D.searchRadiusBox(searchRegionHits, queryPt, currentMaxDist2Limit, [&](const HitIndexKDNode3D &node)
+            {
+                const uint32_t hitIdxJ(node.data);
+                const unsigned int parentIdx(quickUnion.Find(hitToOrigCluster[hitIdxJ]));
+
+                if ((parentIdx == index) || !canBeParent[parentIdx])
+                    return;
+
+                const CaloHit *const pCaloHitJ(allHits[hitIdxJ]);
+                const float distanceSquared((positionVectorI - pCaloHitJ->GetPositionVector()).GetMagnitudeSquared());
+
+                if ((distanceSquared > maxAcceptDistSq) && (distanceSquared > minDistanceSquared))
+                    return;
+
+                const Cluster *const pClusterJ(clusterVector[parentIdx]);
+                const float clusterEnergyJ(pClusterJ->GetHadronicEnergy());
+
+                if ((distanceSquared < minDistanceSquared) ||
+                    ((distanceSquared == minDistanceSquared) && (clusterEnergyJ > bestParentClusterEnergy)))
+                {
+                    minDistanceSquared = distanceSquared;
+                    bestParentClusterEnergy = clusterEnergyJ;
+                    bestParentIndex = static_cast<int>(parentIdx);
+                    bestHitForThisI = pCaloHitJ;
+                    if (distanceSquared < currentMaxDist2Limit)
+                        currentMaxDist2Limit = distanceSquared;
+                }
+                else if ((distanceSquared == minDistanceSquared) &&
+                         (clusterEnergyJ == bestParentClusterEnergy) &&
+                         (NULL != bestHitForThisI) &&
+                         (*pCaloHitJ < *bestHitForThisI))
+                {
+                    bestParentIndex = static_cast<int>(parentIdx);
+                    bestHitForThisI = pCaloHitJ;
+                }
+            });
+        }
+
+        if (bestParentIndex >= 0)
+        {
+            const float closestDistance(std::sqrt(minDistanceSquared));
+            if (this->CanMergeSoftCluster(pDaughterCluster, closestDistance))
+            {
+                const Cluster *const pParentCluster(clusterVector[bestParentIndex]);
+                this->MergeClusters(pParentCluster, pDaughterCluster, clusterListToNameMap);
+                quickUnion.Unite(index, static_cast<unsigned int>(bestParentIndex));
+
+                canBeParent[bestParentIndex] = ((!(pParentCluster->GetHadronicEnergy() < m_minClusterHadEnergy)) &&
+                    (pParentCluster->GetNCaloHits() > m_maxHitsInSoftCluster)) ? 1 : 0;
+
+                std::vector<uint32_t> &parentHits(clusterHitIndices[bestParentIndex]);
+                std::vector<uint32_t> &mergedHits(clusterHitIndices[index]);
+                const size_t midOffset(parentHits.size());
+                parentHits.insert(parentHits.end(), mergedHits.begin(), mergedHits.end());
+                std::inplace_merge(parentHits.begin(), parentHits.begin() + midOffset, parentHits.end(),
+                    [&](const uint32_t lhsIdx, const uint32_t rhsIdx) -> bool
+                    {
+                        return (allHits[lhsIdx]->GetPseudoLayer() < allHits[rhsIdx]->GetPseudoLayer());
+                    });
+                std::vector<uint32_t>().swap(mergedHits);
+            }
         }
     }
 
@@ -134,37 +296,6 @@ void SoftClusterMergingAlgorithm::GetInputClusters(ClusterList &clusterList, Clu
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void SoftClusterMergingAlgorithm::GetInputCaloHits(const ClusterVector &clusterVector, CaloHitList &fullCaloHitList, HitToClusterMap &hitToClusterMap) const
-{
-    int index(-1);
-
-    for (const Cluster *const pCluster : clusterVector)
-    {
-        ++index;
-
-        CaloHitList caloHitList;
-        pCluster->GetOrderedCaloHitList().FillCaloHitList(caloHitList);
-        fullCaloHitList.insert(fullCaloHitList.end(), caloHitList.begin(), caloHitList.end());
-
-        for (const CaloHit *const pCaloHit : caloHitList)
-            (void) hitToClusterMap.insert(HitToClusterMap::value_type(pCaloHit, index));
-    }
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-void SoftClusterMergingAlgorithm::InitializeKDTree(const CaloHitList *const pCaloHitList) 
-{
-    m_hitsToHitsCacheMap->clear();
-    m_hitsKdTree3D->clear();
-    m_hitNodes3D->clear();
-    KDTreeCube hitsBoundingRegion3D = fill_and_bound_3d_kd_tree(this, *pCaloHitList, *m_hitNodes3D, true);
-    m_hitsKdTree3D->build(*m_hitNodes3D, hitsBoundingRegion3D);
-    m_hitNodes3D->clear();
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
 bool SoftClusterMergingAlgorithm::IsSoftCluster(const Cluster *const pDaughterCluster) const
 {
     // Note the cuts applied here are order-dependent - use the order defined in original version of pandora
@@ -203,70 +334,21 @@ bool SoftClusterMergingAlgorithm::IsSoftCluster(const Cluster *const pDaughterCl
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-int SoftClusterMergingAlgorithm::FindBestParentCluster(const ClusterVector &clusterVector, const HitToClusterMap &hitToClusterMap,
-    QuickUnion &quickUnion, const Cluster *const pDaughterCluster, const CaloHitList &daughterHits, float &closestDistance) const
+float SoftClusterMergingAlgorithm::GetMaxAcceptableDistance(const Cluster *const pDaughterCluster, const float distanceCut) const
 {
-    int bestParentIndex(-1);
-    closestDistance = std::numeric_limits<float>::max();
+    float maxDist(m_closestDistanceCut0);
+    const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
 
-    const float searchDistance((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pDaughterCluster->GetOuterLayerHitType()) <= FINE) ?
-        m_maxClusterDistanceFine : m_maxClusterDistanceCoarse);
+    if (daughterInnerLayer > m_innerLayerCut1)
+        maxDist = std::max(maxDist, m_closestDistanceCut1);
 
-    float bestParentClusterEnergy(0.);
-    float minDistanceSquared(std::numeric_limits<float>::max());
+    if (daughterInnerLayer > m_innerLayerCut2)
+        maxDist = std::max(maxDist, m_closestDistanceCut2);
 
-    for (const CaloHit *const pCaloHitI : daughterHits)
-    {
-        const CartesianVector &positionVectorI(pCaloHitI->GetPositionVector());
-        CaloHitList nearby_hits;
+    if ((pDaughterCluster->GetHadronicEnergy() < m_minClusterHadEnergy) || (pDaughterCluster->GetNCaloHits() < m_minHitsInCluster))
+        maxDist = std::max(maxDist, distanceCut);
 
-        // Cache only the radius of the first non-empty search per hit, not the neighbour list (which held
-        // ~4-6 GB per PU200 event). The kd-tree is fixed within a Run, so repeating that search returns the
-        // same set as the original cache; nearby_hits is sorted below.
-        const auto radiusIter = m_hitsToHitsCacheMap->find(pCaloHitI);
-        const float hitSearchDistance((m_hitsToHitsCacheMap->end() != radiusIter) ? radiusIter->second : searchDistance);
-        KDTreeCube searchRegionHits = build_3d_kd_search_region(pCaloHitI, hitSearchDistance, hitSearchDistance, hitSearchDistance);
-        std::vector<HitKDNode3D> found;
-        m_hitsKdTree3D->search(searchRegionHits, found);
-
-        if (!found.empty() && (m_hitsToHitsCacheMap->end() == radiusIter))
-            m_hitsToHitsCacheMap->emplace(pCaloHitI, searchDistance);
-
-        for (const auto &hit : found)
-            nearby_hits.push_back(hit.data);
-
-        nearby_hits.sort(PointerLessThan<CaloHit>());
-
-        for (const CaloHit *const pCaloHitJ : nearby_hits)
-        {
-            if (daughterHits.end() != std::find(daughterHits.begin(), daughterHits.end(), pCaloHitJ))
-                continue;
-
-            const int parentIndex(static_cast<int>(quickUnion.Find(hitToClusterMap.at(pCaloHitJ))));
-            const Cluster *const pClusterJ = clusterVector.at(parentIndex);
-            const float clusterEnergyJ(pClusterJ->GetHadronicEnergy());
-
-            if (clusterEnergyJ < m_minClusterHadEnergy)
-                continue;
-
-            if (pClusterJ->GetNCaloHits() <= m_maxHitsInSoftCluster)
-                continue;
-
-            const float distanceSquared((positionVectorI - pCaloHitJ->GetPositionVector()).GetMagnitudeSquared());
-
-            if ((distanceSquared < minDistanceSquared) || ((distanceSquared == minDistanceSquared) && (clusterEnergyJ > bestParentClusterEnergy)))
-            {
-                minDistanceSquared = distanceSquared;
-                bestParentClusterEnergy = clusterEnergyJ;
-                bestParentIndex = parentIndex;
-            }
-        }
-    }
-
-    if (bestParentIndex >= 0)
-        closestDistance = std::sqrt(minDistanceSquared);
-
-    return bestParentIndex;
+    return maxDist;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
