@@ -11,14 +11,22 @@
 #include "LCFragmentRemoval/MainFragmentRemovalAlgorithm.h"
 
 #include "LCHelpers/ClusterHelper.h"
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/ReclusterHelper.h"
 #include "LCHelpers/SortingHelper.h"
 
-#include <cstdlib>
+#include <algorithm>
 #include <cmath>
-#include <vector>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 using namespace pandora;
 
@@ -27,80 +35,199 @@ namespace lc_content
 
 namespace
 {
-    // ---- cross-pass contact cache (BYTE-IDENTICAL) — see NeutralFragmentRemovalAlgorithm.cc for rationale.
-    // Reuses a (daughter,parent) ChargedClusterContact whenever both clusters' GetNCaloHits is unchanged, skipping
-    // the redundant HitDistanceComparison reconstruction across passes. Cleared at the start of each Run().
-    struct MfrCacheEntry { unsigned int dNH; unsigned int pNH; bool passed; std::vector<ChargedClusterContact> contact; };
-    struct MfrKeyHash
+    struct CachedTrackHelix
     {
-        std::size_t operator()(const std::pair<const Cluster *, const Cluster *> &k) const
-        {
-            return (std::hash<const void *>()(k.first) * 1099511628211ULL) ^ std::hash<const void *>()(k.second);
-        }
-    };
-    std::unordered_map<std::pair<const Cluster *, const Cluster *>, MfrCacheEntry, MfrKeyHash> g_mfr_contactCache;
-
-    /**
-     *  @brief  Bounding sphere (geometric centre of a cluster's hits + enclosing radius), used to cheaply
-     *          pre-reject cluster pairs that cannot be in contact. See GetChargedClusterContactMap.
-     */
-    struct ClusterBoundingSphere
-    {
-        const Cluster  *pCluster;   ///< the cluster
-        CartesianVector centre;     ///< geometric centre of its calo hits
-        float           radius;     ///< distance from the centre to the furthest hit
+        Helix   m_helix;
+        float   m_calZ;
+        float   m_phi0Ref;
     };
 
-    /**
-     *  @brief  Compute the bounding sphere of a cluster: the geometric mean of all its calo-hit positions
-     *          and the distance to the furthest hit. Every hit therefore lies within @p radius of the
-     *          returned centre, so for two clusters the closest possible hit-to-hit separation is at least
-     *          (centre separation - radiusA - radiusB).
-     */
-    CartesianVector GetClusterBoundingSphere(const Cluster *const pCluster, float &radius)
+    struct CachedParentTracks
     {
-        const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
+        bool                            m_ready;
+        float                           m_trackEnergySum;
+        std::vector<CachedTrackHelix>   m_tracks;
 
-        float sumX(0.f), sumY(0.f), sumZ(0.f);
-        unsigned int nHits(0);
-
-        for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+        CachedParentTracks() :
+            m_ready(false),
+            m_trackEnergySum(0.f)
         {
-            for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+        }
+    };
+
+    struct MfrParentSoATable
+    {
+        std::vector<int>    m_cid;
+        std::vector<float>  m_minX;
+        std::vector<float>  m_maxX;
+        std::vector<float>  m_minY;
+        std::vector<float>  m_maxY;
+        std::vector<float>  m_minZ;
+        std::vector<float>  m_maxZ;
+        std::vector<float>  m_cx;
+        std::vector<float>  m_cy;
+        std::vector<float>  m_cz;
+        std::vector<float>  m_rad;
+
+        void Rebuild(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
+            const std::vector<FastClusterGeom> &geoms)
+        {
+            m_cid.clear();
+            m_minX.clear();
+            m_maxX.clear();
+            m_minY.clear();
+            m_maxY.clear();
+            m_minZ.clear();
+            m_maxZ.clear();
+            m_cx.clear();
+            m_cy.clear();
+            m_cz.clear();
+            m_rad.clear();
+
+            for (int q = 0; q < nInit; ++q)
             {
-                const CartesianVector &position((*hitIter)->GetPositionVector());
-                sumX += position.GetX();
-                sumY += position.GetY();
-                sumZ += position.GetZ();
-                ++nHits;
+                if (!alive[q] || !isValidParent[q])
+                    continue;
+
+                const FastClusterGeom &g(geoms[q]);
+                m_cid.push_back(q);
+                m_minX.push_back(g.m_minX);
+                m_maxX.push_back(g.m_maxX);
+                m_minY.push_back(g.m_minY);
+                m_maxY.push_back(g.m_maxY);
+                m_minZ.push_back(g.m_minZ);
+                m_maxZ.push_back(g.m_maxZ);
+                m_cx.push_back(g.m_sphereCentre.GetX());
+                m_cy.push_back(g.m_sphereCentre.GetY());
+                m_cz.push_back(g.m_sphereCentre.GetZ());
+                m_rad.push_back(g.m_sphereRadius);
             }
         }
+    };
 
-        if (0 == nHits)
+    inline void EnsureParentTracksBuilt(const Cluster *const pParentCluster, const float bField, CachedParentTracks &pTracks)
+    {
+        if (pTracks.m_ready)
+            return;
+
+        float trackEnergySum(0.f);
+        const TrackList &parentTrackList(pParentCluster->GetAssociatedTrackList());
+        pTracks.m_tracks.clear();
+        pTracks.m_tracks.reserve(parentTrackList.size());
+
+        for (TrackList::const_iterator iter = parentTrackList.begin(), iterEnd = parentTrackList.end(); iter != iterEnd; ++iter)
         {
-            radius = 0.f;
-            return pCluster->GetCentroid(pCluster->GetInnerPseudoLayer());
+            const Track *const pTrack(*iter);
+            trackEnergySum += pTrack->GetEnergyAtDca();
+            const CartesianVector &calPos(pTrack->GetTrackStateAtCalorimeter().GetPosition());
+            const Helix helix(calPos, pTrack->GetTrackStateAtCalorimeter().GetMomentum(), pTrack->GetCharge(), bField);
+            const CartesianVector &refPt(helix.GetReferencePoint());
+            const float phi0Ref(std::atan2(refPt.GetY() - helix.GetYCentre(), refPt.GetX() - helix.GetXCentre()));
+            pTracks.m_tracks.push_back(CachedTrackHelix{helix, calPos.GetZ(), phi0Ref});
         }
 
-        const CartesianVector centre(sumX / nHits, sumY / nHits, sumZ / nHits);
-
-        float maxDistanceSquared(0.f);
-
-        for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
-        {
-            for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
-            {
-                const float distanceSquared(centre.GetDistanceSquared((*hitIter)->GetPositionVector()));
-
-                if (distanceSquared > maxDistanceSquared)
-                    maxDistanceSquared = distanceSquared;
-            }
-        }
-
-        radius = std::sqrt(maxDistanceSquared);
-        return centre;
+        pTracks.m_trackEnergySum = trackEnergySum;
+        pTracks.m_ready = true;
     }
-}
+
+    inline void ClusterHelixComparisonFast(const Pandora &pandora, const FastClusterGeom &dGeom, const float daughterInnerZ,
+        const FastClusterGeom &pGeom, CachedParentTracks &pTracks, const float bField,
+        const ChargedClusterContact::Parameters &params,
+        float &parentTrackEnergy, float &meanDistanceOut, float &closestDistanceOut)
+    {
+        const Cluster *const pParentCluster(pGeom.m_pCluster);
+        const bool passMipFractionCut((pParentCluster->GetMipFraction() - params.m_helixComparisonMipFractionCut) > std::numeric_limits<float>::epsilon());
+
+        const unsigned int startLayer(dGeom.m_innerLayer);
+        const unsigned int endLayer(passMipFractionCut ?
+            std::max(startLayer + params.m_helixComparisonStartOffset, pGeom.m_outerLayer + params.m_helixComparisonStartOffsetMip) :
+            startLayer + params.m_helixComparisonStartOffset);
+
+        const float clusterZPosition(daughterInnerZ);
+        const unsigned int maxOccupiedLayers(passMipFractionCut ? std::numeric_limits<unsigned int>::max() : params.m_nHelixComparisonLayers);
+
+        EnsureParentTracksBuilt(pParentCluster, bField, pTracks);
+
+        float bestMeanDist(std::numeric_limits<float>::max());
+        float bestClosestDist(std::numeric_limits<float>::max());
+
+        for (std::size_t tIdx = 0U, nT = pTracks.m_tracks.size(); tIdx < nT; ++tIdx)
+        {
+            const CachedTrackHelix &trk(pTracks.m_tracks[tIdx]);
+            const float trackCalorimeterZPosition(trk.m_calZ);
+
+            if ((std::fabs(trackCalorimeterZPosition) > (std::fabs(clusterZPosition) + params.m_maxTrackClusterDeltaZ)) ||
+                ((trackCalorimeterZPosition * clusterZPosition) < 0.f))
+            {
+                continue;
+            }
+
+            const unsigned int nLayersCrossed(FragmentRemovalHelper::GetNLayersCrossed(pandora, trk.m_helix, trackCalorimeterZPosition, clusterZPosition));
+            if (nLayersCrossed > params.m_maxLayersCrossedByHelix)
+                continue;
+
+            float meanDistanceToHelix(std::numeric_limits<float>::max());
+            float closestDistanceToHelix(std::numeric_limits<float>::max());
+
+            PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, FastClusterGeom::ComputeClusterHelixDistanceFast(dGeom, trk.m_helix,
+                trk.m_phi0Ref, startLayer, endLayer, maxOccupiedLayers, closestDistanceToHelix, meanDistanceToHelix));
+
+            if (closestDistanceToHelix < bestClosestDist)
+            {
+                bestMeanDist = meanDistanceToHelix;
+                bestClosestDist = closestDistanceToHelix;
+            }
+        }
+
+        parentTrackEnergy = pTracks.m_trackEnergySum;
+        meanDistanceOut = bestMeanDist;
+        closestDistanceOut = bestClosestDist;
+    }
+
+    inline bool EvaluateChargedGates3To5(const Pandora &pandora, const FastClusterGeom &dGeom,
+        uint8_t &hasDaughterZ, float &daughterZ, const FastClusterGeom &pGeom, CachedParentTracks &pTracks,
+        const float bField, const ChargedClusterContact::Parameters &params,
+        const float close1Sq, const float close2Sq, const float maxCut, ChargedClusterContact &outContact)
+    {
+        if (dGeom.GetInitialDirection().GetCosOpeningAngle(pGeom.GetInitialDirection()) < params.m_minCosOpeningAngle)
+            return false;
+
+        float distanceToClosestHit(std::numeric_limits<float>::max());
+        float closeHitFraction1(0.f), closeHitFraction2(0.f);
+        if (!FastClusterGeom::ComputeHitDistanceBounded(dGeom, pGeom, close1Sq, close2Sq, maxCut,
+                distanceToClosestHit, closeHitFraction1, closeHitFraction2))
+        {
+            return false;
+        }
+
+        unsigned int nContactLayers(0U);
+        float contactFraction(0.f);
+        FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+
+        float coneFraction1(0.f), coneFraction2(0.f), coneFraction3(0.f);
+        FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
+            params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
+            coneFraction1, coneFraction2, coneFraction3);
+
+        if (!hasDaughterZ)
+        {
+            daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
+            hasDaughterZ = 1U;
+        }
+
+        float parentTrackEnergy(0.f);
+        float meanDistanceToHelix(std::numeric_limits<float>::max());
+        float closestDistanceToHelix(std::numeric_limits<float>::max());
+        ClusterHelixComparisonFast(pandora, dGeom, daughterZ, pGeom, pTracks, bField, params,
+            parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+
+        outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
+            nContactLayers, contactFraction, coneFraction1, coneFraction2, coneFraction3,
+            closeHitFraction1, closeHitFraction2, distanceToClosestHit,
+            parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+        return true;
+    }
+} // anonymous namespace
 
 MainFragmentRemovalAlgorithm::MainFragmentRemovalAlgorithm() :
     m_minDaughterCaloHits(5),
@@ -201,37 +328,406 @@ MainFragmentRemovalAlgorithm::MainFragmentRemovalAlgorithm() :
 
 StatusCode MainFragmentRemovalAlgorithm::Run()
 {
-    g_mfr_contactCache.clear();
+    const ClusterList *pClusterList = NULL;
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->empty())
+        return STATUS_CODE_SUCCESS;
+
+    const Pandora &pandora(this->GetPandora());
+    const ParticleId *const pParticleId(PandoraContentApi::GetPlugins(*this)->GetParticleId());
+    const float bField(pandora.GetPlugins()->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f)));
+
+    const int nInit(static_cast<int>(pClusterList->size()));
+    std::vector<const Cluster *> clusters(nInit, nullptr);
+
+    m_ptrToCid.clear();
+    m_ptrToCid.reserve(static_cast<std::size_t>(nInit) * 2U);
+    m_cachedCorrectionLayer.assign(nInit, -1);
+    m_cachedIsLeaving.assign(nInit, -1);
+
+    std::vector<uint8_t> alive(nInit, 1U);
+    std::vector<uint8_t> isValidParent(nInit, 0U);
+    std::vector<uint8_t> isValidDaughter(nInit, 0U);
+    std::vector<uint8_t> hasDaughterZ(nInit, 0U);
+    std::vector<float> daughterZ(nInit, 0.f);
+    std::vector<FastClusterGeom> geoms(nInit);
+    std::vector<CachedParentTracks> parentTracks(nInit);
+    std::vector<int> lastModifiedPass(nInit, 0);
+    std::vector<int> lastEvalPass(nInit, 0);
+    std::vector<std::vector<int> > daughterParentCids(nInit);
+    std::vector<int> modifiedCids;
+    modifiedCids.reserve(256U);
+
+    int initCid(0);
+    for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter, ++initCid)
+    {
+        const Cluster *const pCluster(*iter);
+        clusters[initCid] = pCluster;
+        m_ptrToCid.emplace(pCluster, initCid);
+
+        const bool isNonLepton(!pParticleId->IsMuon(pCluster) && !pParticleId->IsElectron(pCluster));
+        if (!isNonLepton)
+            continue;
+
+        const bool hasTracks(!pCluster->GetAssociatedTrackList().empty());
+        const bool validP(hasTracks);
+        const bool validD(!hasTracks &&
+            (pCluster->GetNCaloHits() >= m_minDaughterCaloHits) &&
+            (pCluster->GetHadronicEnergy() >= m_minDaughterHadronicEnergy));
+
+        isValidParent[initCid] = validP ? 1U : 0U;
+        isValidDaughter[initCid] = validD ? 1U : 0U;
+        if (validP || validD)
+            geoms[initCid].Build(pCluster);
+    }
+
+    const float maxCut(m_contactCutMaxDistance);
+    const float singleAxisCut = (maxCut < 1.e18f) ? (maxCut * 1.00001f + 1.e-3f) : std::numeric_limits<float>::max();
+    const float cutoffSq = (maxCut < 1.e18f) ? ((maxCut * maxCut) * 1.0001f + 1.e-3f) : std::numeric_limits<float>::max();
+    const float lowerMaxCutSq = (maxCut < 1.e18f) ? ((maxCut * maxCut) * 0.99999f) : std::numeric_limits<float>::max();
+    const float close1Sq(m_contactParameters.m_closeHitDistance1 * m_contactParameters.m_closeHitDistance1);
+    const float close2Sq(m_contactParameters.m_closeHitDistance2 * m_contactParameters.m_closeHitDistance2);
+
+    MfrParentSoATable parentTable;
+    parentTable.Rebuild(nInit, alive, isValidParent, geoms);
+    bool parentTableDirty(false);
+
+    auto evalDaughterFull = [&](const int d, ChargedClusterContactVector &outContacts, std::vector<int> &outCids)
+    {
+        outContacts.clear();
+        outCids.clear();
+
+        const FastClusterGeom &dGeom(geoms[d]);
+        const float dMinX(dGeom.m_minX), dMaxX(dGeom.m_maxX);
+        const float dMinY(dGeom.m_minY), dMaxY(dGeom.m_maxY);
+        const float dMinZ(dGeom.m_minZ), dMaxZ(dGeom.m_maxZ);
+        const float dCx(dGeom.m_sphereCentre.GetX());
+        const float dCy(dGeom.m_sphereCentre.GetY());
+        const float dCz(dGeom.m_sphereCentre.GetZ());
+        const float dRad(dGeom.m_sphereRadius);
+
+        const std::size_t nP(parentTable.m_cid.size());
+        if (0U == nP)
+            return;
+
+        const int *const pCid(&parentTable.m_cid[0]);
+        const float *const pMinX(&parentTable.m_minX[0]);
+        const float *const pMaxX(&parentTable.m_maxX[0]);
+        const float *const pMinY(&parentTable.m_minY[0]);
+        const float *const pMaxY(&parentTable.m_maxY[0]);
+        const float *const pMinZ(&parentTable.m_minZ[0]);
+        const float *const pMaxZ(&parentTable.m_maxZ[0]);
+        const float *const pCx(&parentTable.m_cx[0]);
+        const float *const pCy(&parentTable.m_cy[0]);
+        const float *const pCz(&parentTable.m_cz[0]);
+        const float *const pRad(&parentTable.m_rad[0]);
+
+        ChargedClusterContact candidate(nullptr, nullptr, 0U, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+
+        for (std::size_t k = 0U; k < nP; ++k)
+        {
+            const float ax = (dMinX > pMaxX[k]) ? (dMinX - pMaxX[k]) : ((pMinX[k] > dMaxX) ? (pMinX[k] - dMaxX) : 0.f);
+            if (ax > singleAxisCut)
+                continue;
+
+            const float ay = (dMinY > pMaxY[k]) ? (dMinY - pMaxY[k]) : ((pMinY[k] > dMaxY) ? (pMinY[k] - dMaxY) : 0.f);
+            if (ay > singleAxisCut)
+                continue;
+
+            const float az = (dMinZ > pMaxZ[k]) ? (dMinZ - pMaxZ[k]) : ((pMinZ[k] > dMaxZ) ? (pMinZ[k] - dMaxZ) : 0.f);
+            if (az > singleAxisCut)
+                continue;
+
+            const float aabbDistSq(((ax * ax) + (ay * ay)) + (az * az));
+            if (aabbDistSq > cutoffSq)
+                continue;
+            if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
+                continue;
+
+            const int q(pCid[k]);
+            if (q == d)
+                continue;
+
+            const float sdx(dCx - pCx[k]);
+            const float sdy(dCy - pCy[k]);
+            const float sdz(dCz - pCz[k]);
+            const float centreSep(std::sqrt(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz)));
+            if ((centreSep - dRad - pRad[k]) > maxCut)
+                continue;
+
+            if (!EvaluateChargedGates3To5(pandora, dGeom, hasDaughterZ[d], daughterZ[d], geoms[q], parentTracks[q],
+                    bField, m_contactParameters, close1Sq, close2Sq, maxCut, candidate))
+            {
+                continue;
+            }
+
+            if (this->PassesClusterContactCuts(candidate))
+            {
+                outContacts.push_back(candidate);
+                outCids.push_back(q);
+            }
+        }
+    };
+
+    int passIdx(0);
     bool isFirstPass(true), shouldRecalculate(true);
 
     ClusterSet affectedClusters;
     ChargedClusterContactMap chargedClusterContactMap;
 
+    ChargedClusterContactVector scratchContacts;
+    std::vector<int> scratchCids;
+    ChargedClusterContactVector newContacts;
+    std::vector<int> newCids;
+    std::vector<int> affectedCids;
+
+    StatusCode finalStatus(STATUS_CODE_SUCCESS);
+
     while (shouldRecalculate)
     {
+        ++passIdx;
         shouldRecalculate = false;
         const Cluster *pBestParentCluster(NULL), *pBestDaughterCluster(NULL);
 
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetChargedClusterContactMap(isFirstPass, affectedClusters, chargedClusterContactMap));
+        if (isFirstPass)
+        {
+            for (int d = 0; d < nInit; ++d)
+            {
+                if (!isValidDaughter[d])
+                    continue;
 
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetClusterMergingCandidates(chargedClusterContactMap, pBestParentCluster,
-            pBestDaughterCluster));
+                evalDaughterFull(d, scratchContacts, scratchCids);
+                if (!scratchContacts.empty())
+                {
+                    chargedClusterContactMap[clusters[d]].swap(scratchContacts);
+                    daughterParentCids[d].swap(scratchCids);
+                }
+                lastEvalPass[d] = passIdx;
+            }
+            isFirstPass = false;
+        }
+        else
+        {
+            affectedCids.clear();
+            affectedCids.reserve(affectedClusters.size());
+            for (ClusterSet::const_iterator iter = affectedClusters.begin(), iterEnd = affectedClusters.end(); iter != iterEnd; ++iter)
+            {
+                std::unordered_map<const Cluster *, int>::const_iterator mapIt = m_ptrToCid.find(*iter);
+                if (m_ptrToCid.end() != mapIt)
+                    affectedCids.push_back(mapIt->second);
+            }
+            std::sort(affectedCids.begin(), affectedCids.end());
+
+            ChargedClusterContact candidate(nullptr, nullptr, 0U, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+
+            for (std::size_t idxA = 0U, nA = affectedCids.size(); idxA < nA; ++idxA)
+            {
+                const int d(affectedCids[idxA]);
+                if (!alive[d])
+                    continue;
+
+                const Cluster *const pDaughter(clusters[d]);
+                ChargedClusterContactMap::iterator existingIt = chargedClusterContactMap.find(pDaughter);
+
+                if (!isValidDaughter[d])
+                {
+                    if (chargedClusterContactMap.end() != existingIt)
+                        chargedClusterContactMap.erase(existingIt);
+                    daughterParentCids[d].clear();
+                    lastEvalPass[d] = 0;
+                    continue;
+                }
+
+                const int last(lastEvalPass[d]);
+                if (0 == last)
+                {
+                    if (parentTableDirty)
+                    {
+                        parentTable.Rebuild(nInit, alive, isValidParent, geoms);
+                        parentTableDirty = false;
+                    }
+
+                    evalDaughterFull(d, scratchContacts, scratchCids);
+                    if (scratchContacts.empty())
+                    {
+                        if (chargedClusterContactMap.end() != existingIt)
+                            chargedClusterContactMap.erase(existingIt);
+                        daughterParentCids[d].clear();
+                    }
+                    else
+                    {
+                        chargedClusterContactMap[pDaughter].swap(scratchContacts);
+                        daughterParentCids[d].swap(scratchCids);
+                    }
+                    lastEvalPass[d] = passIdx;
+                    continue;
+                }
+
+                // Incremental evaluation against dirty parents modified at pass >= last
+                newContacts.clear();
+                newCids.clear();
+                const FastClusterGeom &dGeom(geoms[d]);
+
+                for (std::size_t mIdx = 0U, nMod = modifiedCids.size(); mIdx < nMod; ++mIdx)
+                {
+                    const int q(modifiedCids[mIdx]);
+                    if ((q == d) || !alive[q] || !isValidParent[q] || (lastModifiedPass[q] < last))
+                        continue;
+
+                    const FastClusterGeom &pGeom(geoms[q]);
+                    const float aabbDistSq = FastClusterGeom::BoxBoxDistSq(
+                        dGeom.m_minX, dGeom.m_minY, dGeom.m_minZ, dGeom.m_maxX, dGeom.m_maxY, dGeom.m_maxZ,
+                        pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+                    if (aabbDistSq > cutoffSq)
+                        continue;
+                    if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
+                        continue;
+
+                    const float centreSep(std::sqrt(dGeom.m_sphereCentre.GetDistanceSquared(pGeom.m_sphereCentre)));
+                    if ((centreSep - dGeom.m_sphereRadius - pGeom.m_sphereRadius) > maxCut)
+                        continue;
+
+                    if (!EvaluateChargedGates3To5(pandora, dGeom, hasDaughterZ[d], daughterZ[d], pGeom, parentTracks[q],
+                            bField, m_contactParameters, close1Sq, close2Sq, maxCut, candidate))
+                    {
+                        continue;
+                    }
+
+                    if (this->PassesClusterContactCuts(candidate))
+                    {
+                        newContacts.push_back(candidate);
+                        newCids.push_back(q);
+                    }
+                }
+
+                // Merge kept old contacts (alive && lastModifiedPass < last) with newContacts in ascending cid order
+                scratchContacts.clear();
+                scratchCids.clear();
+
+                if (chargedClusterContactMap.end() != existingIt)
+                {
+                    const ChargedClusterContactVector &oldContacts(existingIt->second);
+                    const std::vector<int> &oldCids(daughterParentCids[d]);
+                    const std::size_t nOld(oldCids.size());
+                    const std::size_t nNew(newCids.size());
+                    scratchContacts.reserve(nOld + nNew);
+                    scratchCids.reserve(nOld + nNew);
+
+                    std::size_t iOld(0U), iNew(0U);
+                    while ((iOld < nOld) || (iNew < nNew))
+                    {
+                        while (iOld < nOld)
+                        {
+                            const int oldQ(oldCids[iOld]);
+                            if (alive[oldQ] && (lastModifiedPass[oldQ] < last))
+                                break;
+                            ++iOld;
+                        }
+
+                        if ((iOld < nOld) && (iNew < nNew))
+                        {
+                            if (oldCids[iOld] < newCids[iNew])
+                            {
+                                scratchContacts.push_back(oldContacts[iOld]);
+                                scratchCids.push_back(oldCids[iOld]);
+                                ++iOld;
+                            }
+                            else
+                            {
+                                scratchContacts.push_back(newContacts[iNew]);
+                                scratchCids.push_back(newCids[iNew]);
+                                ++iNew;
+                            }
+                        }
+                        else if (iOld < nOld)
+                        {
+                            scratchContacts.push_back(oldContacts[iOld]);
+                            scratchCids.push_back(oldCids[iOld]);
+                            ++iOld;
+                        }
+                        else if (iNew < nNew)
+                        {
+                            scratchContacts.push_back(newContacts[iNew]);
+                            scratchCids.push_back(newCids[iNew]);
+                            ++iNew;
+                        }
+                    }
+
+                    if (scratchContacts.empty())
+                    {
+                        chargedClusterContactMap.erase(existingIt);
+                        daughterParentCids[d].clear();
+                    }
+                    else
+                    {
+                        existingIt->second.swap(scratchContacts);
+                        daughterParentCids[d].swap(scratchCids);
+                    }
+                }
+                else if (!newContacts.empty())
+                {
+                    chargedClusterContactMap[pDaughter].swap(newContacts);
+                    daughterParentCids[d].swap(newCids);
+                }
+
+                lastEvalPass[d] = passIdx;
+            }
+        }
+
+        finalStatus = this->GetClusterMergingCandidates(chargedClusterContactMap, pBestParentCluster, pBestDaughterCluster);
+        if (STATUS_CODE_SUCCESS != finalStatus)
+            break;
 
         if ((NULL != pBestParentCluster) && (NULL != pBestDaughterCluster))
         {
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetAffectedClusters(chargedClusterContactMap, pBestParentCluster,
-                pBestDaughterCluster, affectedClusters));
+            finalStatus = this->GetAffectedClusters(chargedClusterContactMap, pBestParentCluster, pBestDaughterCluster, affectedClusters);
+            if (STATUS_CODE_SUCCESS != finalStatus)
+                break;
 
             chargedClusterContactMap.erase(chargedClusterContactMap.find(pBestDaughterCluster));
             shouldRecalculate = true;
 
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster,
-                pBestDaughterCluster));
+            const int bestParentCid(m_ptrToCid.at(pBestParentCluster));
+            const int bestDaughterCid(m_ptrToCid.at(pBestDaughterCluster));
+            daughterParentCids[bestDaughterCid].clear();
+            alive[bestDaughterCid] = 0U;
+
+            finalStatus = PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pBestDaughterCluster);
+            if (STATUS_CODE_SUCCESS != finalStatus)
+                break;
+
+            const bool isNonLepton(!pParticleId->IsMuon(pBestParentCluster) && !pParticleId->IsElectron(pBestParentCluster));
+            const bool hasTracks(!pBestParentCluster->GetAssociatedTrackList().empty());
+            const bool validP(isNonLepton && hasTracks);
+            const bool validD(isNonLepton && !hasTracks &&
+                (pBestParentCluster->GetNCaloHits() >= m_minDaughterCaloHits) &&
+                (pBestParentCluster->GetHadronicEnergy() >= m_minDaughterHadronicEnergy));
+
+            isValidParent[bestParentCid] = validP ? 1U : 0U;
+            isValidDaughter[bestParentCid] = validD ? 1U : 0U;
+            hasDaughterZ[bestParentCid] = 0U;
+            m_cachedCorrectionLayer[bestParentCid] = -1;
+            m_cachedIsLeaving[bestParentCid] = -1;
+
+            if (validP || validD)
+                geoms[bestParentCid].Build(pBestParentCluster);
+
+            lastModifiedPass[bestParentCid] = passIdx;
+            lastEvalPass[bestParentCid] = 0;
+            parentTableDirty = true;
+
+            std::vector<int>::iterator modPos = std::lower_bound(modifiedCids.begin(), modifiedCids.end(), bestParentCid);
+            if ((modifiedCids.end() == modPos) || (*modPos != bestParentCid))
+                modifiedCids.insert(modPos, bestParentCid);
         }
     }
 
-    return STATUS_CODE_SUCCESS;
+    m_ptrToCid.clear();
+    m_cachedCorrectionLayer.clear();
+    m_cachedIsLeaving.clear();
+
+    return finalStatus;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -242,112 +738,45 @@ StatusCode MainFragmentRemovalAlgorithm::GetChargedClusterContactMap(bool &isFir
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
-    // Filter current cluster list to exclude muon candidates
     ClusterList clusterList;
+    const ParticleId *const pParticleId(PandoraContentApi::GetPlugins(*this)->GetParticleId());
 
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         const Cluster *const pCluster = *iter;
-        const ParticleId *const pParticleId(PandoraContentApi::GetPlugins(*this)->GetParticleId());
-
         if (!pParticleId->IsMuon(pCluster) && !pParticleId->IsElectron(pCluster))
-        {
             clusterList.push_back(pCluster);
-        }
     }
 
-    // Pre-compute bounding spheres of candidate parent clusters (those with an associated track). A cluster
-    // contact can only pass PassesClusterContactCuts if the closest hit-to-hit distance is below
-    // m_contactCutMaxDistance, so a daughter/parent pair whose bounding spheres are separated by more than
-    // that distance is guaranteed to fail and can be skipped without the expensive per-hit ClusterContact
-    // computation. This turns the otherwise O(N_clusters^2) contact search into one that scales with local
-    // cluster density, while producing an identical contact map. Parents are gathered in clusterList order so
-    // the resulting contacts are stored in exactly the same order as the original nested-loop implementation.
-    std::vector<ClusterBoundingSphere> parentBoundingSpheres;
-
-    for (ClusterList::const_iterator iter = clusterList.begin(), iterEnd = clusterList.end(); iter != iterEnd; ++iter)
-    {
-        const Cluster *const pCluster = *iter;
-
-        if (pCluster->GetAssociatedTrackList().empty())
-            continue;
-
-        float radius(0.f);
-        const CartesianVector centre(GetClusterBoundingSphere(pCluster, radius));
-        parentBoundingSpheres.push_back(ClusterBoundingSphere{pCluster, centre, radius});
-    }
-
-    // Create cluster contacts
     for (ClusterList::const_iterator iterI = clusterList.begin(), iterIEnd = clusterList.end(); iterI != iterIEnd; ++iterI)
     {
         const Cluster *const pDaughterCluster = *iterI;
 
-        // Identify whether cluster contacts need to be recalculated
         if (!isFirstPass)
         {
             if (affectedClusters.end() == affectedClusters.find(pDaughterCluster))
                 continue;
 
             ChargedClusterContactMap::iterator pastEntryIter = chargedClusterContactMap.find(pDaughterCluster);
-
             if (chargedClusterContactMap.end() != pastEntryIter)
                 chargedClusterContactMap.erase(pastEntryIter);
         }
 
-        // Apply simple daughter selection cuts
         if (!pDaughterCluster->GetAssociatedTrackList().empty())
             continue;
 
         if ((pDaughterCluster->GetNCaloHits() < m_minDaughterCaloHits) || (pDaughterCluster->GetHadronicEnergy() < m_minDaughterHadronicEnergy))
             continue;
 
-        float daughterRadius(0.f);
-        const CartesianVector daughterCentre(GetClusterBoundingSphere(pDaughterCluster, daughterRadius));
-
-        // Calculate the cluster contact information
-        const unsigned int daughterNCaloHits(pDaughterCluster->GetNCaloHits());
-        for (std::vector<ClusterBoundingSphere>::const_iterator iterJ = parentBoundingSpheres.begin(), iterJEnd = parentBoundingSpheres.end(); iterJ != iterJEnd; ++iterJ)
+        for (ClusterList::const_iterator iterJ = clusterList.begin(), iterJEnd = clusterList.end(); iterJ != iterJEnd; ++iterJ)
         {
-            const Cluster *const pParentCluster = iterJ->pCluster;
-
-            if (pDaughterCluster == pParentCluster)
+            const Cluster *const pParentCluster = *iterJ;
+            if ((pDaughterCluster == pParentCluster) || pParentCluster->GetAssociatedTrackList().empty())
                 continue;
-
-            // Bounding-sphere pre-selection: the closest hit-to-hit distance is at least this separation, so
-            // if it already exceeds the contact-cut max distance the pair cannot pass PassesClusterContactCuts.
-            const float centreSeparation(std::sqrt(daughterCentre.GetDistanceSquared(iterJ->centre)));
-
-            if ((centreSeparation - daughterRadius - iterJ->radius) > m_contactCutMaxDistance)
-                continue;
-
-            // Cross-pass cache: reuse the contact when neither cluster's hit content changed since it was last
-            // computed (identical inputs -> identical contact, same order). Byte-identical.
-            const std::pair<const Cluster *, const Cluster *> contactKey(pDaughterCluster, pParentCluster);
-            const unsigned int parentNCaloHits(pParentCluster->GetNCaloHits());
-            const std::unordered_map<std::pair<const Cluster *, const Cluster *>, MfrCacheEntry, MfrKeyHash>::iterator cacheIter(g_mfr_contactCache.find(contactKey));
-
-            if ((g_mfr_contactCache.end() != cacheIter) && (cacheIter->second.dNH == daughterNCaloHits) && (cacheIter->second.pNH == parentNCaloHits))
-            {
-                if (cacheIter->second.passed)
-                    chargedClusterContactMap[pDaughterCluster].push_back(cacheIter->second.contact.front());
-
-                continue;
-            }
 
             const ChargedClusterContact chargedClusterContact(this->GetPandora(), pDaughterCluster, pParentCluster, m_contactParameters);
-            const bool passed(this->PassesClusterContactCuts(chargedClusterContact));
-
-            MfrCacheEntry &cacheEntry(g_mfr_contactCache[contactKey]);
-            cacheEntry.dNH = daughterNCaloHits;
-            cacheEntry.pNH = parentNCaloHits;
-            cacheEntry.passed = passed;
-            cacheEntry.contact.clear();
-
-            if (passed)
-            {
-                cacheEntry.contact.push_back(chargedClusterContact);
+            if (this->PassesClusterContactCuts(chargedClusterContact))
                 chargedClusterContactMap[pDaughterCluster].push_back(chargedClusterContact);
-            }
         }
     }
     isFirstPass = false;
@@ -397,7 +826,19 @@ StatusCode MainFragmentRemovalAlgorithm::GetClusterMergingCandidates(const Charg
         if (!this->PassesPreselection(pDaughterCluster, contactVector, globalDeltaChi2))
             continue;
 
-        const unsigned int daughterCorrectionLayer(this->GetClusterCorrectionLayer(pDaughterCluster));
+        unsigned int daughterCorrectionLayer(0U);
+        std::unordered_map<const Cluster *, int>::const_iterator cidIt = m_ptrToCid.find(pDaughterCluster);
+        if (m_ptrToCid.end() != cidIt)
+        {
+            const int dCid(cidIt->second);
+            if (m_cachedCorrectionLayer[dCid] < 0)
+                m_cachedCorrectionLayer[dCid] = static_cast<int>(this->GetClusterCorrectionLayer(pDaughterCluster));
+            daughterCorrectionLayer = static_cast<unsigned int>(m_cachedCorrectionLayer[dCid]);
+        }
+        else
+        {
+            daughterCorrectionLayer = this->GetClusterCorrectionLayer(pDaughterCluster);
+        }
 
         for (const ChargedClusterContact &chargedClusterContact : contactVector)
         {
@@ -536,7 +977,8 @@ float MainFragmentRemovalAlgorithm::GetRequiredEvidenceForMerge(const Cluster *c
 {
     // Primary evidence requirement is obtained from change in chi2.
     const float daughterCorrectedClusterEnergy(pDaughterCluster->GetTrackComparisonEnergy(this->GetPandora()));
-    const float parentCorrectedClusterEnergy(chargedClusterContact.GetParentCluster()->GetTrackComparisonEnergy(this->GetPandora()));
+    const Cluster *const pParentCluster(chargedClusterContact.GetParentCluster());
+    const float parentCorrectedClusterEnergy(pParentCluster->GetTrackComparisonEnergy(this->GetPandora()));
     const float parentTrackEnergy(chargedClusterContact.GetParentTrackEnergy());
 
     const float oldChi(ReclusterHelper::GetTrackClusterCompatibility(this->GetPandora(), parentCorrectedClusterEnergy, parentTrackEnergy));
@@ -578,8 +1020,21 @@ float MainFragmentRemovalAlgorithm::GetRequiredEvidenceForMerge(const Cluster *c
 
     // 2. Leaving cluster corrections
     float leavingCorrection(0.f);
+    bool isLeaving(false);
+    std::unordered_map<const Cluster *, int>::const_iterator pCidIt = m_ptrToCid.find(pParentCluster);
+    if (m_ptrToCid.end() != pCidIt)
+    {
+        const int pCid(pCidIt->second);
+        if (m_cachedIsLeaving[pCid] < 0)
+            m_cachedIsLeaving[pCid] = ClusterHelper::IsClusterLeavingDetector(pParentCluster) ? 1 : 0;
+        isLeaving = (0 != m_cachedIsLeaving[pCid]);
+    }
+    else
+    {
+        isLeaving = ClusterHelper::IsClusterLeavingDetector(pParentCluster);
+    }
 
-    if (ClusterHelper::IsClusterLeavingDetector(chargedClusterContact.GetParentCluster()))
+    if (isLeaving)
         leavingCorrection = m_leavingCorrection;
 
     // 3. Energy correction

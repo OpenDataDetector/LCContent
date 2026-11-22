@@ -43,6 +43,14 @@ public:
         const Parameters &parameters);
 
     /**
+     *  @brief  Lightweight direct-value constructor for gate-ordered fast contact evaluation
+     */
+    NeutralClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float coneFraction2, const float coneFraction3,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit);
+
+    /**
      *  @brief  Get the fraction of daughter hits that lie within specified cone 2 along parent direction
      * 
      *  @return The daughter cone fraction
@@ -183,6 +191,19 @@ private:
 
     float               m_minEvidence;                              ///< Min evidence before parent/daughter candidates can be merged
 };
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+inline NeutralClusterContact::NeutralClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float coneFraction2, const float coneFraction3,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit) :
+    ClusterContact(pDaughterCluster, pParentCluster, nContactLayers, contactFraction, coneFraction1,
+        closeHitFraction1, closeHitFraction2, distanceToClosestHit),
+    m_coneFraction2(coneFraction2),
+    m_coneFraction3(coneFraction3)
+{
+}
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 

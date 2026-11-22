@@ -45,6 +45,13 @@ public:
         const Parameters &parameters);
 
     /**
+     *  @brief  Lightweight direct-value constructor for gate-ordered fast contact evaluation
+     */
+    ClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit);
+
+    /**
      *  @brief  Get the address of the daughter candidate cluster
      * 
      *  @return The address of the daughter candidate cluster
@@ -236,6 +243,18 @@ public:
     static float GetEMEnergyWeightedLayerSeparation(const pandora::Cluster *const pClusterI, const pandora::Cluster *const pClusterJ);
 
     /**
+     *  @brief  Non-throwing O(L_I + L_J) electromagnetic energy-weighted mean common layer separation
+     *
+     *  @param  pClusterI address of first cluster
+     *  @param  pClusterJ address of second cluster
+     *  @param  weightedLayerSeparation to receive the energy-weighted mean common layer separation
+     *
+     *  @return STATUS_CODE_SUCCESS if common layer energy sum >= epsilon, else STATUS_CODE_NOT_FOUND
+     */
+    static pandora::StatusCode GetEMEnergyWeightedLayerSeparationFast(const pandora::Cluster *const pClusterI, const pandora::Cluster *const pClusterJ,
+        float &weightedLayerSeparation);
+
+    /**
      *  @brief  Get the electromagnetic energy-weighted mean cluster position for a provided cluster
      * 
      *  @param  pCluster address of the cluster
@@ -247,6 +266,20 @@ public:
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 //------------------------------------------------------------------------------------------------------------------------------------------
+
+inline ClusterContact::ClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit) :
+    m_pDaughterCluster(pDaughterCluster),
+    m_pParentCluster(pParentCluster),
+    m_nContactLayers(nContactLayers),
+    m_contactFraction(contactFraction),
+    m_coneFraction1(coneFraction1),
+    m_closeHitFraction1(closeHitFraction1),
+    m_closeHitFraction2(closeHitFraction2),
+    m_distanceToClosestHit(distanceToClosestHit)
+{
+}
 
 inline const pandora::Cluster *ClusterContact::GetDaughterCluster() const
 {

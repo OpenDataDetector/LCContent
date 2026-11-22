@@ -8,189 +8,104 @@
 
 #include "Pandora/AlgorithmHeaders.h"
 
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/FragmentRemovalHelper.h"
 
-#include <vector>
-#include <unordered_map>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <algorithm>
 #include <limits>
+#include <vector>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 using namespace pandora;
 
 namespace lc_content
 {
 
-namespace
-{
-    // ------------------------------------------------------------------------------------------------------------
-    //  3D k-d tree over a parent cluster's calo-hit positions, giving the EXACT nearest-hit squared distance to a
-    //  query point in O(log H_parent) average with no empty-space scanning. Used by ClusterContact::HitDistanceComparison:
-    //  the closest-hit distance is the minimum over daughter hits of their nearest-parent-hit distance, and the
-    //  close-hit existence flags follow directly from that nearest distance (a hit lies within close1/close2 of a
-    //  daughter hit iff the nearest parent hit does). This is BYTE-IDENTICAL to the brute O(H_daughter x H_parent)
-    //  loop (same set of pair distances; the minimum and the existence tests are exact). The tree is built once per
-    //  parent and cached across all its daughter contacts and passes (see the parent-NN cache below).
-    // ------------------------------------------------------------------------------------------------------------
-    struct KDTree
-    {
-        std::vector<CartesianVector> pts; // reordered in place into an implicit median-split tree
-
-        static float Coord(const CartesianVector &v, int axis)
-        {
-            return (0 == axis) ? v.GetX() : ((1 == axis) ? v.GetY() : v.GetZ());
-        }
-
-        void Build(const pandora::OrderedCaloHitList &orderedCaloHitList)
-        {
-            pts.clear();
-
-            for (pandora::OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
-            {
-                for (pandora::CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
-                    pts.push_back((*hitIter)->GetPositionVector());
-            }
-
-            if (!pts.empty())
-                this->BuildRec(0, static_cast<int>(pts.size()), 0);
-        }
-
-        void BuildRec(int lo, int hi, int depth)
-        {
-            if (hi - lo <= 1)
-                return;
-
-            const int mid((lo + hi) / 2);
-            const int axis(depth % 3);
-
-            std::nth_element(pts.begin() + lo, pts.begin() + mid, pts.begin() + hi,
-                [axis](const CartesianVector &a, const CartesianVector &b) { return Coord(a, axis) < Coord(b, axis); });
-
-            this->BuildRec(lo, mid, depth + 1);
-            this->BuildRec(mid + 1, hi, depth + 1);
-        }
-
-        // Exact nearest-hit squared distance to q (numeric_limits max if empty).
-        float NearestSquared(const CartesianVector &q) const
-        {
-            float best(std::numeric_limits<float>::max());
-
-            if (!pts.empty())
-                this->NearestRec(0, static_cast<int>(pts.size()), 0, q, best);
-
-            return best;
-        }
-
-        void NearestRec(int lo, int hi, int depth, const CartesianVector &q, float &best) const
-        {
-            if (hi <= lo)
-                return;
-
-            const int mid((lo + hi) / 2);
-            const int axis(depth % 3);
-
-            const float distanceSquared(q.GetDistanceSquared(pts[mid]));
-            if (distanceSquared < best)
-                best = distanceSquared;
-
-            const float diff(Coord(q, axis) - Coord(pts[mid], axis));
-            const float diffSquared(diff * diff);
-
-            if (diff < 0.f)
-            {
-                this->NearestRec(lo, mid, depth + 1, q, best);
-                if (diffSquared < best)
-                    this->NearestRec(mid + 1, hi, depth + 1, q, best);
-            }
-            else
-            {
-                this->NearestRec(mid + 1, hi, depth + 1, q, best);
-                if (diffSquared < best)
-                    this->NearestRec(lo, mid, depth + 1, q, best);
-            }
-        }
-    };
-
-    // Per-parent k-d tree cache (single-threaded reco). Keyed by cluster pointer, validated by (nCaloHits, first
-    // hit pointer): any change to a cluster's hits changes nCaloHits, and any pointer reuse for a different cluster
-    // changes the first-hit token, so a stale entry is always rebuilt -> results stay byte-identical. The cache is
-    // self-bounded (cleared if it grows large) so no per-event teardown hook is needed.
-    struct CachedNN { unsigned int nHits; const void *firstHit; KDTree tree; };
-    std::unordered_map<const pandora::Cluster *, CachedNN> g_nnCache;
-
-    const void *FirstHitToken(const pandora::OrderedCaloHitList &ohl)
-    {
-        if (ohl.empty())
-            return nullptr;
-
-        const pandora::CaloHitList *const pFirstLayer(ohl.begin()->second);
-        if ((nullptr == pFirstLayer) || pFirstLayer->empty())
-            return nullptr;
-
-        return static_cast<const void *>(*pFirstLayer->begin());
-    }
-
-    const KDTree &GetParentNN(const pandora::Cluster *const pParentCluster)
-    {
-        const pandora::OrderedCaloHitList &ohl(pParentCluster->GetOrderedCaloHitList());
-        const unsigned int nHits(pParentCluster->GetNCaloHits());
-        const void *const token(FirstHitToken(ohl));
-
-        std::unordered_map<const pandora::Cluster *, CachedNN>::iterator iter(g_nnCache.find(pParentCluster));
-
-        if ((g_nnCache.end() != iter) && (iter->second.nHits == nHits) && (iter->second.firstHit == token))
-            return iter->second.tree;
-
-        if (g_nnCache.size() > 200000)
-            g_nnCache.clear();
-
-        CachedNN &entry(g_nnCache[pParentCluster]);
-        entry.nHits = nHits;
-        entry.firstHit = token;
-        entry.tree.Build(ohl);
-        return entry.tree;
-    }
-} // anonymous namespace
-
 float FragmentRemovalHelper::GetFractionOfCloseHits(const Cluster *const pClusterI, const Cluster *const pClusterJ, const float distanceThreshold)
 {
     const unsigned int nCaloHitsI(pClusterI->GetNCaloHits());
     const float distanceThresholdSquared(distanceThreshold * distanceThreshold);
 
-    if (0 == nCaloHitsI)
-        return 0.;
+    if (0U == nCaloHitsI)
+        return 0.f;
+
+    const unsigned int nCaloHitsJ(pClusterJ->GetNCaloHits());
+    if ((0U == nCaloHitsJ) || (distanceThreshold <= 0.f))
+        return 0.f;
 
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
+
+    if ((nCaloHitsJ > 32U) && (nCaloHitsI > 4U))
+    {
+        FastClusterGeom geomJ;
+        geomJ.Build(pClusterJ);
+
+        unsigned int nCloseHits(0U);
+        for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+        {
+            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+            {
+                const CartesianVector &posI((*hitIterI)->GetPositionVector());
+                if (geomJ.NearestSquaredBounded(posI.GetX(), posI.GetY(), posI.GetZ(), distanceThresholdSquared) < distanceThresholdSquared)
+                    ++nCloseHits;
+            }
+        }
+
+        return static_cast<float>(nCloseHits) / static_cast<float>(nCaloHitsI);
+    }
+
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
+    std::vector<float> jxVec, jyVec, jzVec;
+    jxVec.reserve(nCaloHitsJ);
+    jyVec.reserve(nCaloHitsJ);
+    jzVec.reserve(nCaloHitsJ);
 
-    unsigned int nCloseHits(0);
+    for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
+    {
+        for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+        {
+            const CartesianVector &posJ((*hitIterJ)->GetPositionVector());
+            jxVec.push_back(posJ.GetX());
+            jyVec.push_back(posJ.GetY());
+            jzVec.push_back(posJ.GetZ());
+        }
+    }
 
-    // Loop over hits in cluster I
+    const std::size_t actualJ(jxVec.size());
+    if (0U == actualJ)
+        return 0.f;
+
+    const float *const jx(&jxVec[0]);
+    const float *const jy(&jyVec[0]);
+    const float *const jz(&jzVec[0]);
+    unsigned int nCloseHits(0U);
+
     for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
     {
         for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
         {
-            bool isCloseHit(false);
-            const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
+            const CartesianVector &posI((*hitIterI)->GetPositionVector());
+            const float ix(posI.GetX());
+            const float iy(posI.GetY());
+            const float iz(posI.GetZ());
 
-            // For each hit in cluster I, check whether there is a sufficiently close hit in cluster J
-            for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
+            for (std::size_t k = 0U; k < actualJ; ++k)
             {
-                for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+                const float dx(ix - jx[k]);
+                const float dy(iy - jy[k]);
+                const float dz(iz - jz[k]);
+                const float distanceSquared(((dx * dx) + (dy * dy)) + (dz * dz));
+
+                if (distanceSquared < distanceThresholdSquared)
                 {
-                    const float distanceSquared(positionVectorI.GetDistanceSquared((*hitIterJ)->GetPositionVector()));
-
-                    if (distanceSquared < distanceThresholdSquared)
-                    {
-                        isCloseHit = true;
-                        nCloseHits++;
-                        break;
-                    }
-                }
-
-                if (isCloseHit)
+                    ++nCloseHits;
                     break;
+                }
             }
         }
     }
@@ -349,36 +264,88 @@ StatusCode FragmentRemovalHelper::GetClusterHelixDistance(const Cluster *const p
     if (startLayer > endLayer)
         return STATUS_CODE_INVALID_PARAMETER;
 
-    unsigned int nHits(0), nOccupiedLayers(0);
-    float sumDistanceToHits(0.), minDistanceToHit(std::numeric_limits<float>::max());
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
+    if (orderedCaloHitList.empty())
+        return STATUS_CODE_NOT_FOUND;
 
-    for (unsigned int iLayer = startLayer; iLayer <= endLayer; ++iLayer)
+    const float xCentre(helix.GetXCentre());
+    const float yCentre(helix.GetYCentre());
+    const float radius(helix.GetRadius());
+    const float tanLambda(helix.GetTanLambda());
+    const float charge(helix.GetCharge());
+    const CartesianVector &refPt(helix.GetReferencePoint());
+    const float refZ(refPt.GetZ());
+    const float phi0Ref(std::atan2(refPt.GetY() - yCentre, refPt.GetX() - xCentre));
+    const float twoPi(static_cast<float>(2. * std::acos(-1.0)));
+    const float tanLambdaRadius(tanLambda * radius);
+    const bool hasTanLambdaRadius(std::fabs(tanLambdaRadius) > 1.e-20);
+    const float chargeRadiusTanLambda((charge * radius) * tanLambda);
+    const float eps(std::numeric_limits<float>::epsilon());
+
+    unsigned int nHits(0U), nOccupiedLayers(0U);
+    float sumDistanceToHits(0.f), minDistanceToHit(std::numeric_limits<float>::max());
+
+    for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
     {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
-
-        if (orderedCaloHitList.end() == iter)
+        const unsigned int iLayer(iter->first);
+        if (iLayer < startLayer)
             continue;
+        if (iLayer > endLayer)
+            break;
 
         if (++nOccupiedLayers > maxOccupiedLayers)
             break;
 
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
-            CartesianVector distanceVector(0.f, 0.f, 0.f);
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, helix.GetDistanceToPoint((*hitIter)->GetPositionVector(), distanceVector));
+            const CartesianVector &pos((*hitIter)->GetPositionVector());
+            const float px(pos.GetX());
+            const float py(pos.GetY());
+            const float pz(pos.GetZ());
 
-            const float distance(distanceVector.GetZ());
+            const float phi(std::atan2(py - yCentre, px - xCentre));
 
-            if (distance < minDistanceToHit)
-                minDistanceToHit = distance;
+            int nCircles(0);
+            if (hasTanLambdaRadius)
+            {
+                const float xCircles(((phi0Ref - phi) - ((charge * (pz - refZ)) / tanLambdaRadius)) / twoPi);
 
-            sumDistanceToHits += distance;
-            nHits++;
+                int n1(0), n2(0);
+                if (xCircles >= eps)
+                {
+                    n1 = static_cast<int>(xCircles);
+                    n2 = n1 + 1;
+                }
+                else
+                {
+                    n1 = static_cast<int>(xCircles) - 1;
+                    n2 = n1 + 1;
+                }
+
+                nCircles = ((std::fabs(n1 - xCircles) < std::fabs(n2 - xCircles)) ? n1 : n2);
+            }
+
+            const float dPhi(((twoPi * static_cast<float>(nCircles)) + phi) - phi0Ref);
+            const float zOnHelix(refZ - (chargeRadiusTanLambda * dPhi));
+
+            const float distX(std::fabs(xCentre - px));
+            const float distY(std::fabs(yCentre - py));
+            const float distZ(std::fabs(zOnHelix - pz));
+
+            float distXY(std::sqrt((distX * distX) + (distY * distY)));
+            distXY = std::fabs(distXY - radius);
+
+            const float hitDistance(std::sqrt((distXY * distXY) + (distZ * distZ)));
+
+            if (hitDistance < minDistanceToHit)
+                minDistanceToHit = hitDistance;
+
+            sumDistanceToHits += hitDistance;
+            ++nHits;
         }
     }
 
-    if (0 != nHits)
+    if (0U != nHits)
     {
         meanDistanceToHits = sumDistanceToHits / static_cast<float>(nHits);
         closestDistanceToHit = minDistanceToHit;
@@ -395,46 +362,70 @@ StatusCode FragmentRemovalHelper::GetClusterContactDetails(const Cluster *const 
 {
     const unsigned int startLayer(std::max(pClusterI->GetInnerPseudoLayer(), pClusterJ->GetInnerPseudoLayer()));
     const unsigned int endLayer(std::min(pClusterI->GetOuterPseudoLayer(), pClusterJ->GetOuterPseudoLayer()));
+    if (startLayer > endLayer)
+        return STATUS_CODE_NOT_FOUND;
+
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
 
-    unsigned int nLayersCompared(0), nLayersInContact(0);
+    OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin();
+    OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin();
+    const OrderedCaloHitList::const_iterator iterIEnd = orderedCaloHitListI.end();
+    const OrderedCaloHitList::const_iterator iterJEnd = orderedCaloHitListJ.end();
 
-    for (unsigned int iLayer = startLayer; iLayer <= endLayer; ++iLayer)
+    unsigned int nLayersCompared(0U), nLayersInContact(0U);
+
+    while ((iterI != iterIEnd) && (iterJ != iterJEnd))
     {
-        OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.find(iLayer), iterJ = orderedCaloHitListJ.find(iLayer);
-
-        if ((orderedCaloHitListI.end() == iterI) || (orderedCaloHitListJ.end() == iterJ))
-            continue;
-
-        nLayersCompared++;
-        bool isLayerDone(false);
-
-        for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+        if (iterI->first < iterJ->first)
         {
-            const CartesianVector &positionI((*hitIterI)->GetPositionVector());
-            const float separationCut(1.5f * (*hitIterI)->GetCellLengthScale() * distanceThreshold);
-            const float separationCutSquared(separationCut * separationCut);
-
-            for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
-            {
-                const CartesianVector &positionJ((*hitIterJ)->GetPositionVector());
-                const float separationSquared(positionI.GetDistanceSquared(positionJ));
-
-                if (separationSquared < separationCutSquared)
-                {
-                    nLayersInContact++;
-                    isLayerDone = true;
-                    break;
-                }
-            }
-
-            if (isLayerDone)
-                break;
+            ++iterI;
+            continue;
         }
+        if (iterJ->first < iterI->first)
+        {
+            ++iterJ;
+            continue;
+        }
+
+        const unsigned int iLayer(iterI->first);
+        if (iLayer > endLayer)
+            break;
+
+        if (iLayer >= startLayer)
+        {
+            ++nLayersCompared;
+            bool isLayerDone(false);
+
+            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+            {
+                const CartesianVector &positionI((*hitIterI)->GetPositionVector());
+                const float separationCut((1.5f * (*hitIterI)->GetCellLengthScale()) * distanceThreshold);
+                const float separationCutSquared(separationCut * separationCut);
+
+                for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+                {
+                    const CartesianVector &positionJ((*hitIterJ)->GetPositionVector());
+                    const float separationSquared(positionI.GetDistanceSquared(positionJ));
+
+                    if (separationSquared < separationCutSquared)
+                    {
+                        ++nLayersInContact;
+                        isLayerDone = true;
+                        break;
+                    }
+                }
+
+                if (isLayerDone)
+                    break;
+            }
+        }
+
+        ++iterI;
+        ++iterJ;
     }
 
-    if (nLayersCompared > 0)
+    if (nLayersCompared > 0U)
     {
         contactFraction = static_cast<float>(nLayersInContact) / static_cast<float>(nLayersCompared);
         nContactLayers = nLayersInContact;
@@ -446,61 +437,104 @@ StatusCode FragmentRemovalHelper::GetClusterContactDetails(const Cluster *const 
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-float FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparation(const Cluster *const pClusterI, const Cluster *const pClusterJ)
+StatusCode FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparationFast(const Cluster *const pClusterI, const Cluster *const pClusterJ,
+    float &weightedLayerSeparation)
 {
+    if ((0U == pClusterI->GetNCaloHits()) || (0U == pClusterJ->GetNCaloHits()))
+        return STATUS_CODE_NOT_FOUND;
+
     const unsigned int startPseudoLayer(std::max(pClusterJ->GetInnerPseudoLayer(), pClusterI->GetInnerPseudoLayer()));
     const unsigned int endPseudoLayer(std::min(pClusterJ->GetOuterPseudoLayer(), pClusterI->GetOuterPseudoLayer()));
+    if (startPseudoLayer > endPseudoLayer)
+        return STATUS_CODE_NOT_FOUND;
 
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
 
+    OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin();
+    OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin();
+    const OrderedCaloHitList::const_iterator iterIEnd = orderedCaloHitListI.end();
+    const OrderedCaloHitList::const_iterator iterJEnd = orderedCaloHitListJ.end();
+
     float energySum(0.f), weightedDistance(0.f);
 
-    for (unsigned int pseudoLayer = startPseudoLayer; pseudoLayer <= endPseudoLayer; ++pseudoLayer)
+    while ((iterI != iterIEnd) && (iterJ != iterJEnd))
     {
-        bool isDistanceFound(false);
-        float clusterJLayerEnergy(0.f), closestDistanceSquared(std::numeric_limits<float>::max());
-
-        OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.find(pseudoLayer);
-        OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.find(pseudoLayer);
-
-        if ((orderedCaloHitListI.end() == iterI) || (orderedCaloHitListJ.end() == iterJ))
-            continue;
-
-        for (CaloHitList::const_iterator hIterJ = iterJ->second->begin(), hIterJEnd = iterJ->second->end(); hIterJ != hIterJEnd; ++hIterJ)
+        if (iterI->first < iterJ->first)
         {
-            const CaloHit *const pCaloHitJ(*hIterJ);
-            const CartesianVector &positionJ(pCaloHitJ->GetPositionVector());
-
-            for (CaloHitList::const_iterator hIterI = iterI->second->begin(), hIterIEnd = iterI->second->end(); hIterI != hIterIEnd; ++hIterI)
-            {
-                const CaloHit *const pCaloHitI(*hIterI);
-                const CartesianVector &positionI(pCaloHitI->GetPositionVector());
-
-                const float distanceSquared(positionI.GetDistanceSquared(positionJ));
-
-                if (distanceSquared < closestDistanceSquared)
-                {
-                    isDistanceFound = true;
-                    closestDistanceSquared = distanceSquared;
-                }
-            }
-
-            clusterJLayerEnergy += pCaloHitJ->GetElectromagneticEnergy();
+            ++iterI;
+            continue;
+        }
+        if (iterJ->first < iterI->first)
+        {
+            ++iterJ;
+            continue;
         }
 
-        if (!isDistanceFound)
-            continue;
+        const unsigned int pseudoLayer(iterI->first);
+        if (pseudoLayer > endPseudoLayer)
+            break;
 
-        // ATTN only uses cluster J for energy weighting per-layer
-        energySum += clusterJLayerEnergy;
-        weightedDistance += std::sqrt(closestDistanceSquared) * clusterJLayerEnergy;
+        if (pseudoLayer >= startPseudoLayer)
+        {
+            bool isDistanceFound(false);
+            float clusterJLayerEnergy(0.f), closestDistanceSquared(std::numeric_limits<float>::max());
+
+            for (CaloHitList::const_iterator hIterJ = iterJ->second->begin(), hIterJEnd = iterJ->second->end(); hIterJ != hIterJEnd; ++hIterJ)
+            {
+                const CaloHit *const pCaloHitJ(*hIterJ);
+                const CartesianVector &positionJ(pCaloHitJ->GetPositionVector());
+
+                for (CaloHitList::const_iterator hIterI = iterI->second->begin(), hIterIEnd = iterI->second->end(); hIterI != hIterIEnd; ++hIterI)
+                {
+                    const CaloHit *const pCaloHitI(*hIterI);
+                    const CartesianVector &positionI(pCaloHitI->GetPositionVector());
+
+                    const float distanceSquared(positionI.GetDistanceSquared(positionJ));
+
+                    if (distanceSquared < closestDistanceSquared)
+                    {
+                        isDistanceFound = true;
+                        closestDistanceSquared = distanceSquared;
+                    }
+                }
+
+                clusterJLayerEnergy += pCaloHitJ->GetElectromagneticEnergy();
+            }
+
+            if (isDistanceFound)
+            {
+                // ATTN only uses cluster J for energy weighting per-layer
+                energySum += clusterJLayerEnergy;
+                weightedDistance += std::sqrt(closestDistanceSquared) * clusterJLayerEnergy;
+            }
+        }
+
+        ++iterI;
+        ++iterJ;
     }
 
     if (energySum < std::numeric_limits<float>::epsilon())
+        return STATUS_CODE_NOT_FOUND;
+
+    weightedLayerSeparation = (weightedDistance / energySum);
+    return STATUS_CODE_SUCCESS;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+float FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparation(const Cluster *const pClusterI, const Cluster *const pClusterJ)
+{
+    (void) pClusterJ->GetInnerPseudoLayer();
+    (void) pClusterI->GetInnerPseudoLayer();
+    (void) pClusterJ->GetOuterPseudoLayer();
+    (void) pClusterI->GetOuterPseudoLayer();
+
+    float weightedLayerSeparation(0.f);
+    if (STATUS_CODE_SUCCESS != FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparationFast(pClusterI, pClusterJ, weightedLayerSeparation))
         throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
-    return (weightedDistance / energySum);
+    return weightedLayerSeparation;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -554,97 +588,16 @@ void ClusterContact::HitDistanceComparison(const Cluster *const pDaughterCluster
     const float closeHitDistance1Squared(parameters.m_closeHitDistance1 * parameters.m_closeHitDistance1);
     const float closeHitDistance2Squared(parameters.m_closeHitDistance2 * parameters.m_closeHitDistance2);
 
-    // Apply simple preselection using cosine of opening angle between the clusters
     const float cosOpeningAngle(pDaughterCluster->GetInitialDirection().GetCosOpeningAngle(pParentCluster->GetInitialDirection()));
-
     if (cosOpeningAngle < parameters.m_minCosOpeningAngle)
         return;
 
-    // Calculate all hit distance properties using a spatial grid over the parent hits (see CaloHitGrid above).
-    // BYTE-IDENTICAL to the original brute-force O(H_daughter x H_parent) double loop: the closest-hit distance
-    // is a minimum over the same set of hit-pair distances (order-independent) and the close-hit flags are exact.
-    unsigned int nCloseHits1(0), nCloseHits2(0);
-    float minDistanceSquared(std::numeric_limits<float>::max());
+    FastClusterGeom dGeom, pGeom;
+    dGeom.Build(pDaughterCluster);
+    pGeom.Build(pParentCluster);
 
-    const OrderedCaloHitList &orderedCaloHitListI(pDaughterCluster->GetOrderedCaloHitList());
-    const OrderedCaloHitList &orderedCaloHitListJ(pParentCluster->GetOrderedCaloHitList());
-
-    // For small parents the grid build + expanding-shell lookups cost more than the brute double loop (whose
-    // cost is the few parent hits per daughter hit), so fall back to brute force below this size. The expensive
-    // O(H^2) contacts at high pile-up are dominated by large parents (grown by fragment merging), where the grid
-    // wins. Both branches are byte-identical.
-    static const unsigned int MIN_PARENT_HITS_FOR_GRID(64);
-
-    if (pParentCluster->GetNCaloHits() <= MIN_PARENT_HITS_FOR_GRID)
-    {
-        // Original brute-force path (small parent)
-        for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
-        {
-            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
-            {
-                bool isCloseHit1(false), isCloseHit2(false);
-                const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
-
-                for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
-                {
-                    for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
-                    {
-                        const float distanceSquared(positionVectorI.GetDistanceSquared((*hitIterJ)->GetPositionVector()));
-
-                        if (!isCloseHit1 && (distanceSquared < closeHitDistance1Squared))
-                            isCloseHit1 = true;
-
-                        if (!isCloseHit2 && (distanceSquared < closeHitDistance2Squared))
-                            isCloseHit2 = true;
-
-                        if (distanceSquared < minDistanceSquared)
-                            minDistanceSquared = distanceSquared;
-                    }
-                }
-
-                if (isCloseHit1)
-                    nCloseHits1++;
-
-                if (isCloseHit2)
-                    nCloseHits2++;
-            }
-        }
-    }
-    else
-    {
-        // Cached 3D k-d tree path (large parent): exact nearest-parent-hit distance per daughter hit. The close-hit
-        // flags follow directly (a hit lies within close1/close2 iff the nearest one does). The tree is built once
-        // per parent and reused across all its daughter contacts and passes.
-        const KDTree &parentTree(GetParentNN(pParentCluster));
-
-        for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
-        {
-            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
-            {
-                const CartesianVector &positionVectorI((*hitIterI)->GetPositionVector());
-
-                const float hitMinDistanceSquared(parentTree.NearestSquared(positionVectorI));
-
-                if (hitMinDistanceSquared < minDistanceSquared)
-                    minDistanceSquared = hitMinDistanceSquared;
-
-                if (hitMinDistanceSquared < closeHitDistance1Squared)
-                    nCloseHits1++;
-
-                if (hitMinDistanceSquared < closeHitDistance2Squared)
-                    nCloseHits2++;
-            }
-        }
-    }
-
-    const unsigned int nDaughterCaloHits(pDaughterCluster->GetNCaloHits());
-
-    if (0 == nDaughterCaloHits)
-        throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
-
-    m_distanceToClosestHit = std::sqrt(minDistanceSquared);
-    m_closeHitFraction1 = static_cast<float>(nCloseHits1) / static_cast<float>(nDaughterCaloHits);
-    m_closeHitFraction2 = static_cast<float>(nCloseHits2) / static_cast<float>(nDaughterCaloHits);
+    (void) FastClusterGeom::ComputeHitDistanceBounded(dGeom, pGeom, closeHitDistance1Squared, closeHitDistance2Squared,
+        std::numeric_limits<float>::max(), m_distanceToClosestHit, m_closeHitFraction1, m_closeHitFraction2);
 }
 
 } // namespace lc_content

@@ -12,7 +12,10 @@
 
 #include "LCHelpers/FragmentRemovalHelper.h"
 
+#include <cstdint>
 #include <map>
+#include <unordered_map>
+#include <vector>
 
 namespace lc_content
 {
@@ -49,6 +52,15 @@ public:
      */
     ChargedClusterContact(const pandora::Pandora &pandora, const pandora::Cluster *const pDaughterCluster,
         const pandora::Cluster *const pParentCluster, const Parameters &parameters);
+
+    /**
+     *  @brief  Lightweight direct-value constructor for gate-ordered fast contact evaluation
+     */
+    ChargedClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float coneFraction2, const float coneFraction3,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit,
+        const float parentTrackEnergy, const float meanDistanceToHelix, const float closestDistanceToHelix);
 
     /**
      *  @brief  Get the sum of energies of tracks associated with parent cluster
@@ -310,7 +322,28 @@ private:
     float               m_photonCorrection7;                        ///< Photon correction contribution 7
 
     float               m_minRequiredEvidence;                      ///< Minimum required evidence to merge parent/daughter clusters
+
+    std::unordered_map<const pandora::Cluster *, int> m_ptrToCid;   ///< Per-Run cluster pointer to dense ID map
+    std::vector<int>    m_cachedCorrectionLayer;                    ///< Per-Run cached GetClusterCorrectionLayer (-1 = uncomputed)
+    std::vector<int8_t> m_cachedIsLeaving;                          ///< Per-Run cached IsClusterLeavingDetector (-1 = uncomputed)
 };
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+inline ChargedClusterContact::ChargedClusterContact(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster,
+        const unsigned int nContactLayers, const float contactFraction, const float coneFraction1,
+        const float coneFraction2, const float coneFraction3,
+        const float closeHitFraction1, const float closeHitFraction2, const float distanceToClosestHit,
+        const float parentTrackEnergy, const float meanDistanceToHelix, const float closestDistanceToHelix) :
+    ClusterContact(pDaughterCluster, pParentCluster, nContactLayers, contactFraction, coneFraction1,
+        closeHitFraction1, closeHitFraction2, distanceToClosestHit),
+    m_parentTrackEnergy(parentTrackEnergy),
+    m_coneFraction2(coneFraction2),
+    m_coneFraction3(coneFraction3),
+    m_meanDistanceToHelix(meanDistanceToHelix),
+    m_closestDistanceToHelix(closestDistanceToHelix)
+{
+}
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 

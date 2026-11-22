@@ -13,13 +13,289 @@
 #include "LCFragmentRemoval/PhotonFragmentMergingBaseAlgorithm.h"
 
 #include "LCHelpers/ClusterHelper.h"
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/FragmentRemovalHelper.h"
 #include "LCHelpers/SortingHelper.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    struct PfmClusterCache
+    {
+        FastClusterGeom             m_geom;
+        std::vector<float>          m_lEmEnergy;
+        mutable CartesianVector     m_emWeightedPos;
+        mutable int8_t              m_emPosState;       // 0 = uncomputed, 1 = valid, -1 = throws NOT_FOUND
+        mutable int8_t              m_crossedGapState;  // -1 = uncomputed, 0 = false, 1 = true
+
+        PfmClusterCache() :
+            m_emWeightedPos(0.f, 0.f, 0.f),
+            m_emPosState(0),
+            m_crossedGapState(-1)
+        {
+        }
+
+        void Build(const Cluster *const pCluster)
+        {
+            m_geom.Build(pCluster);
+            m_lEmEnergy.clear();
+            m_emPosState = 0;
+            m_crossedGapState = -1;
+
+            if (0U == m_geom.m_actualHits)
+                return;
+
+            m_lEmEnergy.reserve(m_geom.m_actualHits);
+            const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+            for (OrderedCaloHitList::const_iterator iter = ohl.begin(), iterEnd = ohl.end(); iter != iterEnd; ++iter)
+            {
+                const CaloHitList *const pCaloHitList(iter->second);
+                if ((nullptr == pCaloHitList) || pCaloHitList->empty())
+                    continue;
+
+                for (CaloHitList::const_iterator hIter = pCaloHitList->begin(), hIterEnd = pCaloHitList->end(); hIter != hIterEnd; ++hIter)
+                    m_lEmEnergy.push_back((*hIter)->GetElectromagneticEnergy());
+            }
+        }
+
+        const CartesianVector &GetEMWeightedPosition() const
+        {
+            if (0 == m_emPosState)
+            {
+                try
+                {
+                    m_emWeightedPos = FragmentRemovalHelper::GetEMEnergyWeightedPosition(m_geom.m_pCluster);
+                    m_emPosState = 1;
+                }
+                catch (StatusCodeException &)
+                {
+                    m_emPosState = -1;
+                    throw;
+                }
+            }
+            else if (m_emPosState < 0)
+            {
+                throw StatusCodeException(STATUS_CODE_NOT_FOUND);
+            }
+            return m_emWeightedPos;
+        }
+
+        bool DoesClusterCrossGap(const Pandora &pandora, const int maxLayer) const
+        {
+            if (m_crossedGapState < 0)
+            {
+                const bool crossed(ClusterHelper::DoesClusterCrossGapRegion(pandora, m_geom.m_pCluster, 0, maxLayer));
+                m_crossedGapState = crossed ? 1 : 0;
+            }
+            return (0 != m_crossedGapState);
+        }
+    };
+
+    struct PfmParentSoA
+    {
+        std::vector<unsigned int>   m_actualHits;
+        std::vector<unsigned int>   m_innerLayer;
+        std::vector<unsigned int>   m_outerLayer;
+        std::vector<float>          m_minX;
+        std::vector<float>          m_maxX;
+        std::vector<float>          m_minY;
+        std::vector<float>          m_maxY;
+        std::vector<float>          m_minZ;
+        std::vector<float>          m_maxZ;
+
+        void Init(const std::vector<PfmClusterCache> &caches)
+        {
+            const std::size_t n(caches.size());
+            m_actualHits.resize(n);
+            m_innerLayer.resize(n);
+            m_outerLayer.resize(n);
+            m_minX.resize(n);
+            m_maxX.resize(n);
+            m_minY.resize(n);
+            m_maxY.resize(n);
+            m_minZ.resize(n);
+            m_maxZ.resize(n);
+            for (std::size_t i = 0U; i < n; ++i)
+                this->UpdateEntry(i, caches[i]);
+        }
+
+        inline void UpdateEntry(const std::size_t idx, const PfmClusterCache &c)
+        {
+            m_actualHits[idx] = c.m_geom.m_actualHits;
+            m_innerLayer[idx] = c.m_geom.m_innerLayer;
+            m_outerLayer[idx] = c.m_geom.m_outerLayer;
+            m_minX[idx] = c.m_geom.m_minX;
+            m_maxX[idx] = c.m_geom.m_maxX;
+            m_minY[idx] = c.m_geom.m_minY;
+            m_maxY[idx] = c.m_geom.m_maxY;
+            m_minZ[idx] = c.m_geom.m_minZ;
+            m_maxZ[idx] = c.m_geom.m_maxZ;
+        }
+    };
+
+    /**
+     *  @brief  Non-throwing O(L_P + L_D) exact SoA equivalent of
+     *          FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparation(pParentCluster, pDaughterCluster)
+     */
+    inline bool ComputeEMWeightedLayerSepFast(const PfmClusterCache &parentCache, const PfmClusterCache &daughterCache,
+        float &weightedLayerSeparation)
+    {
+        const FastClusterGeom &geomI(parentCache.m_geom);
+        const FastClusterGeom &geomJ(daughterCache.m_geom);
+
+        const std::size_t nLI(geomI.m_layers.size());
+        const std::size_t nLJ(geomJ.m_layers.size());
+        if ((0U == nLI) || (0U == nLJ))
+            return false;
+
+        const FastLayerSpan *const layersI(&geomI.m_layers[0]);
+        const FastLayerSpan *const layersJ(&geomJ.m_layers[0]);
+        const float *const lxI(&geomI.m_lx[0]);
+        const float *const lyI(&geomI.m_ly[0]);
+        const float *const lzI(&geomI.m_lz[0]);
+        const float *const lxJ(&geomJ.m_lx[0]);
+        const float *const lyJ(&geomJ.m_ly[0]);
+        const float *const lzJ(&geomJ.m_lz[0]);
+        const float *const emJ(&daughterCache.m_lEmEnergy[0]);
+
+        std::size_t idxI(0U), idxJ(0U);
+        float energySum(0.f), weightedDistance(0.f);
+
+        while ((idxI < nLI) && (idxJ < nLJ))
+        {
+            const unsigned int layerI(layersI[idxI].m_pseudoLayer);
+            const unsigned int layerJ(layersJ[idxJ].m_pseudoLayer);
+
+            if (layerI < layerJ)
+            {
+                ++idxI;
+                continue;
+            }
+            if (layerJ < layerI)
+            {
+                ++idxJ;
+                continue;
+            }
+
+            const FastLayerSpan &sI(layersI[idxI]);
+            const FastLayerSpan &sJ(layersJ[idxJ]);
+            ++idxI;
+            ++idxJ;
+
+            bool isDistanceFound(false);
+            float clusterJLayerEnergy(0.f);
+            float closestDistanceSquared(std::numeric_limits<float>::max());
+
+            const unsigned int endI(sI.m_start + sI.m_count);
+            const unsigned int endJ(sJ.m_start + sJ.m_count);
+
+            for (unsigned int b = sJ.m_start; b < endJ; ++b)
+            {
+                const float jx(lxJ[b]);
+                const float jy(lyJ[b]);
+                const float jz(lzJ[b]);
+
+                for (unsigned int a = sI.m_start; a < endI; ++a)
+                {
+                    const float dx(lxI[a] - jx);
+                    const float dy(lyI[a] - jy);
+                    const float dz(lzI[a] - jz);
+                    const float distanceSquared(((dx * dx) + (dy * dy)) + (dz * dz));
+
+                    if (distanceSquared < closestDistanceSquared)
+                    {
+                        isDistanceFound = true;
+                        closestDistanceSquared = distanceSquared;
+                    }
+                }
+
+                clusterJLayerEnergy += emJ[b];
+            }
+
+            if (!isDistanceFound)
+                continue;
+
+            energySum += clusterJLayerEnergy;
+            weightedDistance += std::sqrt(closestDistanceSquared) * clusterJLayerEnergy;
+        }
+
+        if (energySum < std::numeric_limits<float>::epsilon())
+            return false;
+
+        weightedLayerSeparation = (weightedDistance / energySum);
+        return true;
+    }
+
+    /**
+     *  @brief  Exact closest hit-to-hit distance matching ClusterHelper::GetDistanceToClosestHit(pDaughter, pParent)
+     */
+    inline float ComputeExactClosestHitDistance(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom)
+    {
+        if ((0U == dGeom.m_actualHits) || (0U == pGeom.m_actualHits))
+            return std::numeric_limits<float>::max();
+
+        float minDistanceSquared(std::numeric_limits<float>::max());
+
+        if (!dGeom.m_leafNodes.empty())
+        {
+            const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
+            const std::size_t nLeaves(dGeom.m_leafNodes.size());
+            const float *const dbx(&dGeom.m_bx[0]);
+            const float *const dby(&dGeom.m_by[0]);
+            const float *const dbz(&dGeom.m_bz[0]);
+
+            for (std::size_t leafIdx = 0U; leafIdx < nLeaves; ++leafIdx)
+            {
+                const FastBVHNode &leaf(leaves[leafIdx]);
+                const float boxDistSq = FastClusterGeom::BoxBoxDistSq(
+                    leaf.m_minX, leaf.m_minY, leaf.m_minZ, leaf.m_maxX, leaf.m_maxY, leaf.m_maxZ,
+                    pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+
+                if (boxDistSq >= minDistanceSquared)
+                    continue;
+
+                const int start(leaf.m_leftOrStart);
+                const int end(start + leaf.m_count);
+                for (int i = start; i < end; ++i)
+                {
+                    const float d2(pGeom.NearestSquaredBounded(dbx[i], dby[i], dbz[i], minDistanceSquared));
+                    if (d2 < minDistanceSquared)
+                        minDistanceSquared = d2;
+                }
+            }
+        }
+        else
+        {
+            const float *const dlx(&dGeom.m_lx[0]);
+            const float *const dly(&dGeom.m_ly[0]);
+            const float *const dlz(&dGeom.m_lz[0]);
+            const unsigned int nD(dGeom.m_actualHits);
+
+            for (unsigned int i = 0U; i < nD; ++i)
+            {
+                const float d2(pGeom.NearestSquaredBounded(dlx[i], dly[i], dlz[i], minDistanceSquared));
+                if (d2 < minDistanceSquared)
+                    minDistanceSquared = d2;
+            }
+        }
+
+        return std::sqrt(minDistanceSquared);
+    }
+} // anonymous namespace
 
 PhotonFragmentMergingBaseAlgorithm::PhotonFragmentMergingBaseAlgorithm() :
     m_transProfileEcalOnly(true),
@@ -87,7 +363,7 @@ StatusCode PhotonFragmentMergingBaseAlgorithm::Run()
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->MergePhotonFragmentWithPhotons(photonClusterVec));
 
     if (!photonClusterVec.empty() && !neutralClusterVec.empty())
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->MergeNeutralFragmentWithPhotons(photonClusterVec,neutralClusterVec));
+        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->MergeNeutralFragmentWithPhotons(photonClusterVec, neutralClusterVec));
 
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->DeleteClusters(photonClusterVec, neutralClusterVec, unusedClusterVec));
 
@@ -136,43 +412,147 @@ StatusCode PhotonFragmentMergingBaseAlgorithm::GetAffectedClusterVec(const Clust
 
 StatusCode PhotonFragmentMergingBaseAlgorithm::MergePhotonFragmentWithPhotons(ClusterVector &photonClusterVec) const
 {
-    for (ClusterVector::reverse_iterator iterD = photonClusterVec.rbegin(), iterDEnd = photonClusterVec.rend(); iterD != iterDEnd; ++iterD)
-    {
-        const Cluster *const pDaughterCluster(*iterD);
+    const std::size_t nPhotons(photonClusterVec.size());
+    if (nPhotons < 2U)
+        return STATUS_CODE_SUCCESS;
 
+    std::vector<PfmClusterCache> photonCaches(nPhotons);
+    for (std::size_t i = 0U; i < nPhotons; ++i)
+    {
+        if (NULL != photonClusterVec[i])
+            photonCaches[i].Build(photonClusterVec[i]);
+    }
+
+    PfmParentSoA pSoA;
+    pSoA.Init(photonCaches);
+
+    const unsigned int *const pHits(&pSoA.m_actualHits[0]);
+    const unsigned int *const pInner(&pSoA.m_innerLayer[0]);
+    const unsigned int *const pOuter(&pSoA.m_outerLayer[0]);
+    const float *const pMinX(&pSoA.m_minX[0]);
+    const float *const pMaxX(&pSoA.m_maxX[0]);
+    const float *const pMinY(&pSoA.m_minY[0]);
+    const float *const pMaxY(&pSoA.m_maxY[0]);
+    const float *const pMinZ(&pSoA.m_minZ[0]);
+    const float *const pMaxZ(&pSoA.m_maxZ[0]);
+
+    const CartesianVector zAxis(0.f, 0.f, 1.f);
+
+    for (int iD = static_cast<int>(nPhotons) - 1; iD >= 0; --iD)
+    {
+        const Cluster *const pDaughterCluster(photonClusterVec[iD]);
         if (NULL == pDaughterCluster)
             continue;
 
+        const PfmClusterCache &dCache(photonCaches[iD]);
+        if (0U == dCache.m_geom.m_actualHits)
+            continue;
+
+        const unsigned int dInner(dCache.m_geom.m_innerLayer);
+        const unsigned int dOuter(dCache.m_geom.m_outerLayer);
+        const float dMinX(dCache.m_geom.m_minX), dMaxX(dCache.m_geom.m_maxX);
+        const float dMinY(dCache.m_geom.m_minY), dMaxY(dCache.m_geom.m_maxY);
+        const float dMinZ(dCache.m_geom.m_minZ), dMaxZ(dCache.m_geom.m_maxZ);
+
         const Cluster *pBestParentCluster(NULL);
+        int bestParentIdx(-1);
         float bestClusterSeparation(std::numeric_limits<float>::max());
 
-        for (ClusterVector::reverse_iterator iterP = iterD, iterPEnd = photonClusterVec.rend(); iterP != iterPEnd; ++iterP)
+        for (int iP = iD - 1; iP >= 0; --iP)
         {
-            const Cluster *const pParentCluster(*iterP);
-
+            const Cluster *const pParentCluster(photonClusterVec[iP]);
             if (NULL == pParentCluster)
                 continue;
 
-            if (pDaughterCluster == pParentCluster)
+            if ((0U == pHits[iP]) || (pInner[iP] > dOuter) || (dInner > pOuter[iP]))
                 continue;
+
+            const float maxAllowedSep = (m_maxWeightedLayerSeparation < bestClusterSeparation) ?
+                m_maxWeightedLayerSeparation : bestClusterSeparation;
+
+            if (maxAllowedSep < 0.f)
+                continue;
+
+            if (maxAllowedSep < 1.e18f)
+            {
+                const float safeSep(maxAllowedSep * 1.001f + 1.e-2f);
+                const float ax = (dMinX > pMaxX[iP]) ? (dMinX - pMaxX[iP]) : ((pMinX[iP] > dMaxX) ? (pMinX[iP] - dMaxX) : 0.f);
+                if (ax > safeSep)
+                    continue;
+
+                const float ay = (dMinY > pMaxY[iP]) ? (dMinY - pMaxY[iP]) : ((pMinY[iP] > dMaxY) ? (pMinY[iP] - dMaxY) : 0.f);
+                if (ay > safeSep)
+                    continue;
+
+                const float az = (dMinZ > pMaxZ[iP]) ? (dMinZ - pMaxZ[iP]) : ((pMinZ[iP] > dMaxZ) ? (pMinZ[iP] - dMaxZ) : 0.f);
+                if (az > safeSep)
+                    continue;
+
+                const float aabbDistSq(((ax * ax) + (ay * ay)) + (az * az));
+                if (aabbDistSq > (safeSep * safeSep))
+                    continue;
+            }
+
+            float clusterSeparation(0.f);
+            const PfmClusterCache &pCache(photonCaches[iP]);
+            if (!ComputeEMWeightedLayerSepFast(pCache, dCache, clusterSeparation))
+                continue;
+
+            if ((clusterSeparation > m_maxWeightedLayerSeparation) ||
+                (clusterSeparation < m_minWeightedLayerSeparation) ||
+                (clusterSeparation > bestClusterSeparation))
+            {
+                continue;
+            }
 
             try
             {
-                const float clusterSeparation(FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparation(pParentCluster, pDaughterCluster));
-
-                if ((clusterSeparation > m_maxWeightedLayerSeparation) ||
-                    (clusterSeparation < m_minWeightedLayerSeparation) ||
-                    (clusterSeparation > bestClusterSeparation))
-                {
-                    continue;
-                }
-
                 PhotonFragmentMergingBaseAlgorithm::Parameters parameters;
-                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetEvidenceForMerging(pParentCluster, pDaughterCluster, clusterSeparation, parameters));
+
+                ShowerProfilePlugin::ShowerPeakList showerPeakList;
+                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetShowerPeakList(pParentCluster, pDaughterCluster, showerPeakList));
+
+                const ClusterFitResult &parentFitResult(pParentCluster->GetFitToAllHitsResult());
+                const ClusterFitResult &daughterFitResult(pDaughterCluster->GetFitToAllHitsResult());
+                const CartesianVector &parentCentroid(pCache.GetEMWeightedPosition());
+                const CartesianVector &daughterCentroid(dCache.GetEMWeightedPosition());
+
+                parameters.m_weightedLayerSeparation = clusterSeparation;
+                parameters.m_energyOfMainCluster = pParentCluster->GetElectromagneticEnergy();
+                parameters.m_energyOfCandidateCluster = pDaughterCluster->GetElectromagneticEnergy();
+
+                parameters.m_energyOfMainPeak = 0.f;
+                if (showerPeakList.size() > 0U)
+                {
+                    for (CaloHitList::const_iterator iter = showerPeakList.at(0).GetPeakCaloHitList().begin(),
+                        iterEnd = showerPeakList.at(0).GetPeakCaloHitList().end(); iter != iterEnd; ++iter)
+                    {
+                        parameters.m_energyOfMainPeak += (*iter)->GetElectromagneticEnergy();
+                    }
+                }
+                parameters.m_energyOfCandidatePeak = 0.f;
+                if (showerPeakList.size() > 1U)
+                {
+                    for (CaloHitList::const_iterator iter = showerPeakList.at(1).GetPeakCaloHitList().begin(),
+                        iterEnd = showerPeakList.at(1).GetPeakCaloHitList().end(); iter != iterEnd; ++iter)
+                    {
+                        parameters.m_energyOfCandidatePeak += (*iter)->GetElectromagneticEnergy();
+                    }
+                }
+                parameters.m_hitSeparation = ComputeExactClosestHitDistance(dCache.m_geom, pCache.m_geom);
+                parameters.m_centroidSeparation = (parentCentroid - daughterCentroid).GetMagnitude();
+                parameters.m_nCaloHitsMain = pParentCluster->GetNCaloHits();
+                parameters.m_nCaloHitsCandidate = pDaughterCluster->GetNCaloHits();
+                parameters.m_cosineMain = parentFitResult.IsFitSuccessful() ?
+                    parentFitResult.GetDirection().GetCosOpeningAngle(zAxis) : -std::numeric_limits<float>::max();
+                parameters.m_cosineCandidate = daughterFitResult.IsFitSuccessful() ?
+                    daughterFitResult.GetDirection().GetCosOpeningAngle(zAxis) : -std::numeric_limits<float>::max();
+                parameters.m_hasCrossedGap = pCache.DoesClusterCrossGap(this->GetPandora(), m_transProfileMaxLayer);
 
                 if (this->GetPhotonPhotonMergingFlag(parameters))
                 {
                     pBestParentCluster = pParentCluster;
+                    bestParentIdx = iP;
                     bestClusterSeparation = clusterSeparation;
                 }
             }
@@ -184,7 +564,9 @@ StatusCode PhotonFragmentMergingBaseAlgorithm::MergePhotonFragmentWithPhotons(Cl
         if (NULL != pBestParentCluster)
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterD = NULL;
+            photonClusterVec[iD] = NULL;
+            photonCaches[bestParentIdx].Build(pBestParentCluster);
+            pSoA.UpdateEntry(static_cast<std::size_t>(bestParentIdx), photonCaches[bestParentIdx]);
         }
     }
 
@@ -193,42 +575,151 @@ StatusCode PhotonFragmentMergingBaseAlgorithm::MergePhotonFragmentWithPhotons(Cl
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-StatusCode PhotonFragmentMergingBaseAlgorithm::MergeNeutralFragmentWithPhotons(ClusterVector &photonClusterVec,ClusterVector &neutralClusterVec) const
+StatusCode PhotonFragmentMergingBaseAlgorithm::MergeNeutralFragmentWithPhotons(ClusterVector &photonClusterVec, ClusterVector &neutralClusterVec) const
 {
-    for (ClusterVector::reverse_iterator iterD = neutralClusterVec.rbegin(), iterDEnd =neutralClusterVec.rend(); iterD != iterDEnd; ++iterD)
-    {
-        const Cluster *const pDaughterCluster(*iterD);
+    const std::size_t nPhotons(photonClusterVec.size());
+    const std::size_t nNeutrals(neutralClusterVec.size());
+    if ((0U == nPhotons) || (0U == nNeutrals))
+        return STATUS_CODE_SUCCESS;
 
+    std::vector<PfmClusterCache> photonCaches(nPhotons);
+    for (std::size_t i = 0U; i < nPhotons; ++i)
+    {
+        if (NULL != photonClusterVec[i])
+            photonCaches[i].Build(photonClusterVec[i]);
+    }
+
+    PfmParentSoA pSoA;
+    pSoA.Init(photonCaches);
+
+    const unsigned int *const pHits(&pSoA.m_actualHits[0]);
+    const unsigned int *const pInner(&pSoA.m_innerLayer[0]);
+    const unsigned int *const pOuter(&pSoA.m_outerLayer[0]);
+    const float *const pMinX(&pSoA.m_minX[0]);
+    const float *const pMaxX(&pSoA.m_maxX[0]);
+    const float *const pMinY(&pSoA.m_minY[0]);
+    const float *const pMaxY(&pSoA.m_maxY[0]);
+    const float *const pMinZ(&pSoA.m_minZ[0]);
+    const float *const pMaxZ(&pSoA.m_maxZ[0]);
+
+    const CartesianVector zAxis(0.f, 0.f, 1.f);
+    PfmClusterCache dCache;
+
+    for (int iD = static_cast<int>(nNeutrals) - 1; iD >= 0; --iD)
+    {
+        const Cluster *const pDaughterCluster(neutralClusterVec[iD]);
         if (NULL == pDaughterCluster)
             continue;
 
+        dCache.Build(pDaughterCluster);
+        if (0U == dCache.m_geom.m_actualHits)
+            continue;
+
+        const unsigned int dInner(dCache.m_geom.m_innerLayer);
+        const unsigned int dOuter(dCache.m_geom.m_outerLayer);
+        const float dMinX(dCache.m_geom.m_minX), dMaxX(dCache.m_geom.m_maxX);
+        const float dMinY(dCache.m_geom.m_minY), dMaxY(dCache.m_geom.m_maxY);
+        const float dMinZ(dCache.m_geom.m_minZ), dMaxZ(dCache.m_geom.m_maxZ);
+
         const Cluster *pBestParentCluster(NULL);
+        int bestParentIdx(-1);
         float bestClusterSeparation(std::numeric_limits<float>::max());
 
-        for (ClusterVector::reverse_iterator iterP = photonClusterVec.rbegin(), iterPEnd = photonClusterVec.rend(); iterP != iterPEnd; ++iterP)
+        for (int iP = static_cast<int>(nPhotons) - 1; iP >= 0; --iP)
         {
-            const Cluster *const pParentCluster(*iterP);
-
+            const Cluster *const pParentCluster(photonClusterVec[iP]);
             if (NULL == pParentCluster)
                 continue;
 
+            if ((0U == pHits[iP]) || (pInner[iP] > dOuter) || (dInner > pOuter[iP]))
+                continue;
+
+            const float maxAllowedSep = (m_maxWeightedLayerSeparation < bestClusterSeparation) ?
+                m_maxWeightedLayerSeparation : bestClusterSeparation;
+
+            if (maxAllowedSep < 0.f)
+                continue;
+
+            if (maxAllowedSep < 1.e18f)
+            {
+                const float safeSep(maxAllowedSep * 1.001f + 1.e-2f);
+                const float ax = (dMinX > pMaxX[iP]) ? (dMinX - pMaxX[iP]) : ((pMinX[iP] > dMaxX) ? (pMinX[iP] - dMaxX) : 0.f);
+                if (ax > safeSep)
+                    continue;
+
+                const float ay = (dMinY > pMaxY[iP]) ? (dMinY - pMaxY[iP]) : ((pMinY[iP] > dMaxY) ? (pMinY[iP] - dMaxY) : 0.f);
+                if (ay > safeSep)
+                    continue;
+
+                const float az = (dMinZ > pMaxZ[iP]) ? (dMinZ - pMaxZ[iP]) : ((pMinZ[iP] > dMaxZ) ? (pMinZ[iP] - dMaxZ) : 0.f);
+                if (az > safeSep)
+                    continue;
+
+                const float aabbDistSq(((ax * ax) + (ay * ay)) + (az * az));
+                if (aabbDistSq > (safeSep * safeSep))
+                    continue;
+            }
+
+            float clusterSeparation(0.f);
+            const PfmClusterCache &pCache(photonCaches[iP]);
+            if (!ComputeEMWeightedLayerSepFast(pCache, dCache, clusterSeparation))
+                continue;
+
+            if ((clusterSeparation > m_maxWeightedLayerSeparation) ||
+                (clusterSeparation < m_minWeightedLayerSeparation) ||
+                (clusterSeparation > bestClusterSeparation))
+            {
+                continue;
+            }
+
             try
             {
-                const float clusterSeparation(FragmentRemovalHelper::GetEMEnergyWeightedLayerSeparation(pParentCluster, pDaughterCluster));
-
-                if ((clusterSeparation > m_maxWeightedLayerSeparation) ||
-                    (clusterSeparation < m_minWeightedLayerSeparation) ||
-                    (clusterSeparation > bestClusterSeparation))
-                {
-                    continue;
-                }
-
                 PhotonFragmentMergingBaseAlgorithm::Parameters parameters;
-                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetEvidenceForMerging(pParentCluster, pDaughterCluster, clusterSeparation, parameters));
+
+                ShowerProfilePlugin::ShowerPeakList showerPeakList;
+                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetShowerPeakList(pParentCluster, pDaughterCluster, showerPeakList));
+
+                const ClusterFitResult &parentFitResult(pParentCluster->GetFitToAllHitsResult());
+                const ClusterFitResult &daughterFitResult(pDaughterCluster->GetFitToAllHitsResult());
+                const CartesianVector &parentCentroid(pCache.GetEMWeightedPosition());
+                const CartesianVector &daughterCentroid(dCache.GetEMWeightedPosition());
+
+                parameters.m_weightedLayerSeparation = clusterSeparation;
+                parameters.m_energyOfMainCluster = pParentCluster->GetElectromagneticEnergy();
+                parameters.m_energyOfCandidateCluster = pDaughterCluster->GetElectromagneticEnergy();
+
+                parameters.m_energyOfMainPeak = 0.f;
+                if (showerPeakList.size() > 0U)
+                {
+                    for (CaloHitList::const_iterator iter = showerPeakList.at(0).GetPeakCaloHitList().begin(),
+                        iterEnd = showerPeakList.at(0).GetPeakCaloHitList().end(); iter != iterEnd; ++iter)
+                    {
+                        parameters.m_energyOfMainPeak += (*iter)->GetElectromagneticEnergy();
+                    }
+                }
+                parameters.m_energyOfCandidatePeak = 0.f;
+                if (showerPeakList.size() > 1U)
+                {
+                    for (CaloHitList::const_iterator iter = showerPeakList.at(1).GetPeakCaloHitList().begin(),
+                        iterEnd = showerPeakList.at(1).GetPeakCaloHitList().end(); iter != iterEnd; ++iter)
+                    {
+                        parameters.m_energyOfCandidatePeak += (*iter)->GetElectromagneticEnergy();
+                    }
+                }
+                parameters.m_hitSeparation = ComputeExactClosestHitDistance(dCache.m_geom, pCache.m_geom);
+                parameters.m_centroidSeparation = (parentCentroid - daughterCentroid).GetMagnitude();
+                parameters.m_nCaloHitsMain = pParentCluster->GetNCaloHits();
+                parameters.m_nCaloHitsCandidate = pDaughterCluster->GetNCaloHits();
+                parameters.m_cosineMain = parentFitResult.IsFitSuccessful() ?
+                    parentFitResult.GetDirection().GetCosOpeningAngle(zAxis) : -std::numeric_limits<float>::max();
+                parameters.m_cosineCandidate = daughterFitResult.IsFitSuccessful() ?
+                    daughterFitResult.GetDirection().GetCosOpeningAngle(zAxis) : -std::numeric_limits<float>::max();
+                parameters.m_hasCrossedGap = pCache.DoesClusterCrossGap(this->GetPandora(), m_transProfileMaxLayer);
 
                 if (this->GetPhotonNeutralMergingFlag(parameters))
                 {
                     pBestParentCluster = pParentCluster;
+                    bestParentIdx = iP;
                     bestClusterSeparation = clusterSeparation;
                 }
             }
@@ -240,7 +731,9 @@ StatusCode PhotonFragmentMergingBaseAlgorithm::MergeNeutralFragmentWithPhotons(C
         if (NULL != pBestParentCluster)
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterD = NULL;
+            neutralClusterVec[iD] = NULL;
+            photonCaches[bestParentIdx].Build(pBestParentCluster);
+            pSoA.UpdateEntry(static_cast<std::size_t>(bestParentIdx), photonCaches[bestParentIdx]);
         }
     }
 
