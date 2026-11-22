@@ -10,13 +10,16 @@
 
 #include "LCUtility/KDTreeLinkerToolsT.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <vector>
 
 namespace lc_content
 {
 
 /**
- *  @brief  Class that implements the KDTree partition of 2D space and a closest point search algorithm
+ *  @brief  Flat implicit-median KDTree with exact pre-order range and branch-and-bound queries
  */
 template <typename DATA, unsigned DIM = 2>
 class KDTreeLinkerAlgo
@@ -33,7 +36,7 @@ public:
     ~KDTreeLinkerAlgo();
 
     /**
-     *  @brief  Build the KD tree from the "eltList" in the space define by "region"
+     *  @brief  Build the KD tree from the "eltList" in the space defined by "region"
      * 
      *  @param  eltList
      *  @param  region
@@ -41,13 +44,34 @@ public:
     void build(std::vector<KDTreeNodeInfoT<DATA, DIM> > &eltList, const KDTreeBoxT<DIM> &region);
 
     /**
-     *  @brief  Search in the KDTree for all points that would be contained in the given searchbox
-     *          The founded points are stored in resRecHitList
+     *  @brief  Search in the KDTree for all points contained in the given searchBox
+     *          in exact pre-order matching the recursive implementation
      * 
      *  @param  searchBox
      *  @param  resRecHitList
      */
-    void search(const KDTreeBoxT<DIM> &searchBox, std::vector<KDTreeNodeInfoT<DATA, DIM> > &resRecHitList);
+    void search(const KDTreeBoxT<DIM> &searchBox, std::vector<KDTreeNodeInfoT<DATA, DIM> > &resRecHitList) const;
+
+    /**
+     *  @brief  Visit leaves inside searchBox in exact pre-order, stopping immediately when visitLeaf(node) returns false
+     * 
+     *  @param  searchBox
+     *  @param  visitLeaf
+     */
+    template <typename Visitor>
+    void searchUntil(const KDTreeBoxT<DIM> &searchBox, Visitor visitLeaf) const;
+
+    /**
+     *  @brief  Visit leaves inside searchBox in exact pre-order while pruning subtrees whose bounding box
+     *          exceeds maxDist2Limit * 1.0001f + 1e-3f from queryPt (maxDist2Limit may shrink dynamically)
+     * 
+     *  @param  searchBox
+     *  @param  queryPt
+     *  @param  maxDist2Limit
+     *  @param  visitLeaf
+     */
+    template <typename Visitor>
+    void searchRadiusBox(const KDTreeBoxT<DIM> &searchBox, const float queryPt[DIM], float &maxDist2Limit, Visitor visitLeaf) const;
 
     /**
      *  @brief  findNearestNeighbour
@@ -56,21 +80,21 @@ public:
      *  @param  result
      *  @param  distance
      */
-    void findNearestNeighbour(const KDTreeNodeInfoT<DATA, DIM> &point, const KDTreeNodeInfoT<DATA, DIM> *&result, float &distance);
+    void findNearestNeighbour(const KDTreeNodeInfoT<DATA, DIM> &point, const KDTreeNodeInfoT<DATA, DIM> *&result, float &distance) const;
 
     /**
      *  @brief  Whether the tree is empty
      * 
      *  @return boolean
      */
-    bool empty();
+    bool empty() const;
 
     /**
-     *  @brief  Return the number of nodes + leaves in the tree (nElements should be (size() +1) / 2)
+     *  @brief  Return the number of nodes + leaves in the tree (nElements == (size() + 1) / 2)
      * 
      *  @return the number of nodes + leaves in the tree
      */
-    int size();
+    int size() const;
 
     /**
      *  @brief  Clear all allocated structures
@@ -78,94 +102,68 @@ public:
     void clear();
 
 private:
-    /**
-     *  @brief  Get the next node from the node pool
-     * 
-     *  @return the next node from the node pool
-     */
-    KDTreeNodeT<DATA, DIM> *getNextNode();
+    struct SearchFrame
+    {
+        int             low;
+        int             high;
+        int             depth;
+        unsigned char   loMask;
+        unsigned char   hiMask;
+        unsigned char   interLoMask;
+        unsigned char   interHiMask;
+        unsigned char   isRoot;
+    };
+
+    struct RadiusFrame
+    {
+        int                 low;
+        int                 high;
+        int                 depth;
+        unsigned char       loMask;
+        unsigned char       hiMask;
+        unsigned char       interLoMask;
+        unsigned char       interHiMask;
+        unsigned char       isFC;
+        unsigned char       isRoot;
+        KDTreeBoxT<DIM>     box;
+    };
 
     /**
-     *  @brief  Fast median search with Wirth algorithm in eltList between low and high indexes.
-     * 
-     *  @param  low
-     *  @param  high
-     *  @param  treeDepth
+     *  @brief  Fast median search with Wirth algorithm in leaves_ between low and high indexes.
      */
     int medianSearch(int low, int high, int treeDepth);
 
     /**
-     *  @brief  Recursive kdtree builder. Is called by build()
-     * 
-     *  @param  low
-     *  @param  high
-     *  @param  depth
-     *  @param  region
+     *  @brief  Recursive implicit-median builder.
      */
-    KDTreeNodeT<DATA, DIM> *recBuild(int low, int high, int depth, const KDTreeBoxT<DIM> &region);
+    void recBuild(int low, int high, int depth);
 
     /**
-     *  @brief  Recursive kdtree search. Is called by search()
-     * 
-     *  @param  current
-     *  @param  trackBox
+     *  @brief  Recursive nearest neighbour search on flat arrays.
      */
-    void recSearch(const KDTreeNodeT<DATA, DIM> *current, const KDTreeBoxT<DIM> &trackBox);
+    void recNearestNeighbour(unsigned depth, int low, int high, const KDTreeNodeInfoT<DATA, DIM> &point,
+        const KDTreeNodeInfoT<DATA, DIM> *&bestMatch, float &bestDist) const;
 
     /**
-     *  @brief  Recursive nearest neighbour search. Is called by findNearestNeighbour()
-     * 
-     *  @param  depth
-     *  @param  current
-     *  @param  point
-     *  @param  best_match
-     *  @param  best_dist
-     */
-    void recNearestNeighbour(unsigned depth, const KDTreeNodeT<DATA, DIM> *current, const KDTreeNodeInfoT<DATA, DIM> &point,
-          const KDTreeNodeT<DATA, DIM> *&best_match, float &best_dist);
-
-    /**
-     *  @brief  Add all elements of an subtree to the closest elements. Used during the recSearch().
-     * 
-     *  @param  current
-     */
-    void addSubtree(const KDTreeNodeT<DATA, DIM> *current);
-
-    /**
-     *  @brief  dist2
-     * 
-     *  @param  a
-     *  @param  b
-     * 
-     *  @return dist2
+     *  @brief  Squared distance between two node infos.
      */
     float dist2(const KDTreeNodeInfoT<DATA, DIM> &a, const KDTreeNodeInfoT<DATA, DIM> &b) const;
 
     /**
-     *  @brief  Frees the KDTree.
+     *  @brief  Squared distance from queryPt to an axis-aligned box.
      */
-    void clearTree();
+    static float pointBoxDistSq(const float queryPt[DIM], const KDTreeBoxT<DIM> &box);
 
-    KDTreeNodeT<DATA, DIM>                     *root_;              ///< The KDTree root
-    KDTreeNodeT<DATA, DIM>                     *nodePool_;          ///< Node pool allows us to do just 1 call to new for each tree building
-    int                                         nodePoolSize_;      ///< The node pool size
-    int                                         nodePoolPos_;       ///< The node pool position
-
-    std::vector<KDTreeNodeInfoT<DATA, DIM> >   *closestNeighbour;   ///< The closest neighbour
-    std::vector<KDTreeNodeInfoT<DATA, DIM> >   *initialEltList;     ///< The initial element list
+    std::vector<KDTreeNodeInfoT<DATA, DIM> >    leaves_;
+    std::vector<float>                          splitVals_;
+    KDTreeBoxT<DIM>                             rootRegion_;
 };
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline KDTreeLinkerAlgo<DATA, DIM>::KDTreeLinkerAlgo() :
-    root_(nullptr),
-    nodePool_(nullptr),
-    nodePoolSize_(-1),
-    nodePoolPos_(-1),
-    closestNeighbour(nullptr),
-    initialEltList(nullptr)
+inline KDTreeLinkerAlgo<DATA, DIM>::KDTreeLinkerAlgo()
 {
 }
 
@@ -182,17 +180,27 @@ inline KDTreeLinkerAlgo<DATA, DIM>::~KDTreeLinkerAlgo()
 template <typename DATA, unsigned DIM>
 inline void KDTreeLinkerAlgo<DATA, DIM>::build(std::vector<KDTreeNodeInfoT<DATA, DIM> > &eltList, const KDTreeBoxT<DIM> &region)
 {
-    if (eltList.size())
+    leaves_.clear();
+    splitVals_.clear();
+
+    if (!eltList.empty())
     {
-        initialEltList = &eltList;
-        const size_t mysize = initialEltList->size();
+        rootRegion_ = region;
+        if ((eltList.capacity() > 2 * eltList.size()) && (eltList.capacity() > 64))
+        {
+            leaves_.assign(eltList.begin(), eltList.end());
+        }
+        else
+        {
+            leaves_.swap(eltList);
+        }
 
-        nodePoolSize_ = mysize * 2 - 1;
-        nodePool_ = new KDTreeNodeT<DATA, DIM>[nodePoolSize_];
-
-        // Here we build the KDTree
-        root_ = this->recBuild(0, mysize, 0, region);
-        initialEltList = nullptr;
+        const int nLeaves = static_cast<int>(leaves_.size());
+        if (nLeaves >= 2)
+        {
+            splitVals_.resize(static_cast<size_t>(nLeaves), 0.f);
+            this->recBuild(0, nLeaves, 0);
+        }
     }
 }
 
@@ -201,9 +209,6 @@ inline void KDTreeLinkerAlgo<DATA, DIM>::build(std::vector<KDTreeNodeInfoT<DATA,
 template <typename DATA, unsigned DIM>
 inline int KDTreeLinkerAlgo<DATA, DIM>::medianSearch(int low, int high, int treeDepth)
 {
-    // We should have at least 1 element to calculate the median...
-    //assert(low < high);
-
     const int nbrElts = high - low;
     int median = nbrElts / 2 - (1 - 1 * (nbrElts & 1));
     median += low;
@@ -213,20 +218,19 @@ inline int KDTreeLinkerAlgo<DATA, DIM>::medianSearch(int low, int high, int tree
 
     while (l < m)
     {
-        KDTreeNodeInfoT<DATA, DIM> elt = (*initialEltList)[median];
+        KDTreeNodeInfoT<DATA, DIM> elt = leaves_[median];
         int i = l;
         int j = m;
 
         do
         {
-            // The even depth is associated to dim1 dimension, the odd one to dim2 dimension
-            const unsigned thedim = treeDepth % DIM;
-            while ((*initialEltList)[i].dims[thedim] < elt.dims[thedim]) ++i;
-            while ((*initialEltList)[j].dims[thedim] > elt.dims[thedim]) --j;
+            const unsigned thedim = static_cast<unsigned>(treeDepth) % DIM;
+            while (leaves_[i].dims[thedim] < elt.dims[thedim]) ++i;
+            while (leaves_[j].dims[thedim] > elt.dims[thedim]) --j;
 
             if (i <= j)
             {
-                std::swap((*initialEltList)[i], (*initialEltList)[j]);
+                std::swap(leaves_[i], leaves_[j]);
                 i++;
                 j--;
             }
@@ -243,84 +247,130 @@ inline int KDTreeLinkerAlgo<DATA, DIM>::medianSearch(int low, int high, int tree
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline void KDTreeLinkerAlgo<DATA, DIM>::search(const KDTreeBoxT<DIM> &trackBox, std::vector<KDTreeNodeInfoT<DATA, DIM> > &recHits)
+inline void KDTreeLinkerAlgo<DATA, DIM>::recBuild(int low, int high, int depth)
 {
-    if (root_)
-    {
-        closestNeighbour = &recHits;
-        this->recSearch(root_, trackBox);
-        closestNeighbour = nullptr;
-    }
+    const int portionSize = high - low;
+    if (portionSize <= 1)
+        return;
+
+    int medianId = this->medianSearch(low, high, depth);
+    const unsigned thedim = static_cast<unsigned>(depth) % DIM;
+    const float medianVal = leaves_[medianId].dims[thedim];
+
+    ++depth;
+    ++medianId;
+    splitVals_[medianId] = medianVal;
+
+    this->recBuild(low, medianId, depth);
+    this->recBuild(medianId, high, depth);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline void KDTreeLinkerAlgo<DATA, DIM>::recSearch(const KDTreeNodeT<DATA, DIM> *current, const KDTreeBoxT<DIM> &trackBox)
+inline void KDTreeLinkerAlgo<DATA, DIM>::search(const KDTreeBoxT<DIM> &trackBox, std::vector<KDTreeNodeInfoT<DATA, DIM> > &resRecHitList) const
 {
-    // By construction, current can't be null
-    //assert(current != 0);
-    // By Construction, a node can't have just 1 son.
-    //assert (!(((current->left == 0) && (current->right != 0)) || ((current->left != 0) && (current->right == 0))));
+    const int nLeaves = static_cast<int>(leaves_.size());
+    if (0 == nLeaves)
+        return;
 
-    if ((current->left == nullptr) && (current->right == nullptr))
+    if (1 == nLeaves)
     {
-        // Leaf case
-        // If point inside the rectangle/area
         bool isInside = true;
-
-        for (unsigned i = 0; i < DIM; ++i)
+        const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[0];
+        for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
         {
-            const auto thedim = current->info.dims[i];
-            isInside = isInside && thedim >= trackBox.dimmin[i] && thedim <= trackBox.dimmax[i];
+            const float thedim = leaf.dims[dimIdx];
+            isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
         }
-
         if (isInside)
-            closestNeighbour->push_back(current->info);
+            resRecHitList.push_back(leaf);
+        return;
     }
-    else
+
+    const unsigned fullMask = (1u << DIM) - 1u;
+    unsigned rootLoMask = 0u;
+    unsigned rootHiMask = 0u;
+    unsigned rootInterLoMask = 0u;
+    unsigned rootInterHiMask = 0u;
+
+    for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
     {
-        // Node case
-        // If region( v->left ) is fully contained in the rectangle
-        bool isFullyContained = true;
-        bool hasIntersection = true;
+        const unsigned bit = 1u << dimIdx;
+        if (rootRegion_.dimmin[dimIdx] >= trackBox.dimmin[dimIdx]) rootLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] <= trackBox.dimmax[dimIdx]) rootHiMask |= bit;
+        if (rootRegion_.dimmin[dimIdx] < trackBox.dimmax[dimIdx]) rootInterLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] > trackBox.dimmin[dimIdx]) rootInterHiMask |= bit;
+    }
 
-        for (unsigned i = 0; i < DIM; ++i)
+    SearchFrame stack[64];
+    int sp = 0;
+    stack[sp++] = {0, nLeaves, 0,
+        static_cast<unsigned char>(rootLoMask),
+        static_cast<unsigned char>(rootHiMask),
+        static_cast<unsigned char>(rootInterLoMask),
+        static_cast<unsigned char>(rootInterHiMask),
+        1};
+
+    while (sp > 0)
+    {
+        const SearchFrame cur = stack[--sp];
+
+        if (!cur.isRoot)
         {
-            const auto regionmin = current->left->region.dimmin[i];
-            const auto regionmax = current->left->region.dimmax[i];
-            isFullyContained = isFullyContained && (regionmin >= trackBox.dimmin[i] && regionmax <= trackBox.dimmax[i]);
-            hasIntersection = hasIntersection && (regionmin < trackBox.dimmax[i] && regionmax > trackBox.dimmin[i]);
+            if (static_cast<unsigned>(cur.loMask & cur.hiMask) == fullMask)
+            {
+                resRecHitList.insert(resRecHitList.end(), leaves_.begin() + cur.low, leaves_.begin() + cur.high);
+                continue;
+            }
+            if (cur.high - cur.low == 1)
+            {
+                bool isInside = true;
+                const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[cur.low];
+                for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+                {
+                    const float thedim = leaf.dims[dimIdx];
+                    isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
+                }
+                if (isInside)
+                    resRecHitList.push_back(leaf);
+                continue;
+            }
         }
 
-        if (isFullyContained)
+        const int mid = cur.low + ((cur.high - cur.low + 1) >> 1);
+        const unsigned splitDim = static_cast<unsigned>(cur.depth) % DIM;
+        const float splitVal = splitVals_[mid];
+        const unsigned bit = 1u << splitDim;
+
+        const unsigned rLo = (splitVal >= trackBox.dimmin[splitDim]) ? (cur.loMask | bit) : (cur.loMask & ~bit);
+        const unsigned rHi = cur.hiMask;
+        const unsigned rILo = (splitVal < trackBox.dimmax[splitDim]) ? (cur.interLoMask | bit) : (cur.interLoMask & ~bit);
+        const unsigned rIHi = cur.interHiMask;
+
+        if (((rLo & rHi) == fullMask) || ((rILo & rIHi) == fullMask))
         {
-            this->addSubtree(current->left);
-        }
-        else if (hasIntersection)
-        {
-            this->recSearch(current->left, trackBox);
+            stack[sp++] = {mid, cur.high, cur.depth + 1,
+                static_cast<unsigned char>(rLo),
+                static_cast<unsigned char>(rHi),
+                static_cast<unsigned char>(rILo),
+                static_cast<unsigned char>(rIHi),
+                0};
         }
 
-        //if region( v->right ) is fully contained in the rectangle
-        isFullyContained = true;
-        hasIntersection = true;
+        const unsigned lLo = cur.loMask;
+        const unsigned lHi = (splitVal <= trackBox.dimmax[splitDim]) ? (cur.hiMask | bit) : (cur.hiMask & ~bit);
+        const unsigned lILo = cur.interLoMask;
+        const unsigned lIHi = (splitVal > trackBox.dimmin[splitDim]) ? (cur.interHiMask | bit) : (cur.interHiMask & ~bit);
 
-        for (unsigned i = 0; i < DIM; ++i)
+        if (((lLo & lHi) == fullMask) || ((lILo & lIHi) == fullMask))
         {
-            const auto regionmin = current->right->region.dimmin[i];
-            const auto regionmax = current->right->region.dimmax[i];
-            isFullyContained = isFullyContained && (regionmin >= trackBox.dimmin[i] && regionmax <= trackBox.dimmax[i]);
-            hasIntersection = hasIntersection && (regionmin < trackBox.dimmax[i] && regionmax > trackBox.dimmin[i]);
-        }
-
-        if (isFullyContained)
-        {
-            this->addSubtree(current->right);
-        }
-        else if (hasIntersection)
-        {
-            this->recSearch(current->right, trackBox);
+            stack[sp++] = {cur.low, mid, cur.depth + 1,
+                static_cast<unsigned char>(lLo),
+                static_cast<unsigned char>(lHi),
+                static_cast<unsigned char>(lILo),
+                static_cast<unsigned char>(lIHi),
+                0};
         }
     }
 }
@@ -328,23 +378,290 @@ inline void KDTreeLinkerAlgo<DATA, DIM>::recSearch(const KDTreeNodeT<DATA, DIM> 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline void KDTreeLinkerAlgo<DATA, DIM>::findNearestNeighbour(const KDTreeNodeInfoT<DATA, DIM> &point, const KDTreeNodeInfoT<DATA, DIM> *&result,
-    float &distance)
+template <typename Visitor>
+inline void KDTreeLinkerAlgo<DATA, DIM>::searchUntil(const KDTreeBoxT<DIM> &trackBox, Visitor visitLeaf) const
 {
-    if (nullptr != result || distance != std::numeric_limits<float>::max())
+    const int nLeaves = static_cast<int>(leaves_.size());
+    if (0 == nLeaves)
+        return;
+
+    if (1 == nLeaves)
     {
-        result = nullptr;
-        distance = std::numeric_limits<float>::max();
+        bool isInside = true;
+        const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[0];
+        for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+        {
+            const float thedim = leaf.dims[dimIdx];
+            isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
+        }
+        if (isInside)
+            (void) visitLeaf(leaf);
+        return;
     }
 
-    if (root_)
+    const unsigned fullMask = (1u << DIM) - 1u;
+    unsigned rootLoMask = 0u;
+    unsigned rootHiMask = 0u;
+    unsigned rootInterLoMask = 0u;
+    unsigned rootInterHiMask = 0u;
+
+    for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
     {
-        const KDTreeNodeT<DATA, DIM> *best_match = nullptr;
-        this->recNearestNeighbour(0, root_, point, best_match, distance);
+        const unsigned bit = 1u << dimIdx;
+        if (rootRegion_.dimmin[dimIdx] >= trackBox.dimmin[dimIdx]) rootLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] <= trackBox.dimmax[dimIdx]) rootHiMask |= bit;
+        if (rootRegion_.dimmin[dimIdx] < trackBox.dimmax[dimIdx]) rootInterLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] > trackBox.dimmin[dimIdx]) rootInterHiMask |= bit;
+    }
+
+    SearchFrame stack[64];
+    int sp = 0;
+    stack[sp++] = {0, nLeaves, 0,
+        static_cast<unsigned char>(rootLoMask),
+        static_cast<unsigned char>(rootHiMask),
+        static_cast<unsigned char>(rootInterLoMask),
+        static_cast<unsigned char>(rootInterHiMask),
+        1};
+
+    while (sp > 0)
+    {
+        const SearchFrame cur = stack[--sp];
+
+        if (!cur.isRoot)
+        {
+            if (static_cast<unsigned>(cur.loMask & cur.hiMask) == fullMask)
+            {
+                for (int idx = cur.low; idx < cur.high; ++idx)
+                {
+                    if (!visitLeaf(leaves_[idx]))
+                        return;
+                }
+                continue;
+            }
+            if (cur.high - cur.low == 1)
+            {
+                bool isInside = true;
+                const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[cur.low];
+                for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+                {
+                    const float thedim = leaf.dims[dimIdx];
+                    isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
+                }
+                if (isInside && !visitLeaf(leaf))
+                    return;
+                continue;
+            }
+        }
+
+        const int mid = cur.low + ((cur.high - cur.low + 1) >> 1);
+        const unsigned splitDim = static_cast<unsigned>(cur.depth) % DIM;
+        const float splitVal = splitVals_[mid];
+        const unsigned bit = 1u << splitDim;
+
+        const unsigned rLo = (splitVal >= trackBox.dimmin[splitDim]) ? (cur.loMask | bit) : (cur.loMask & ~bit);
+        const unsigned rHi = cur.hiMask;
+        const unsigned rILo = (splitVal < trackBox.dimmax[splitDim]) ? (cur.interLoMask | bit) : (cur.interLoMask & ~bit);
+        const unsigned rIHi = cur.interHiMask;
+
+        if (((rLo & rHi) == fullMask) || ((rILo & rIHi) == fullMask))
+        {
+            stack[sp++] = {mid, cur.high, cur.depth + 1,
+                static_cast<unsigned char>(rLo),
+                static_cast<unsigned char>(rHi),
+                static_cast<unsigned char>(rILo),
+                static_cast<unsigned char>(rIHi),
+                0};
+        }
+
+        const unsigned lLo = cur.loMask;
+        const unsigned lHi = (splitVal <= trackBox.dimmax[splitDim]) ? (cur.hiMask | bit) : (cur.hiMask & ~bit);
+        const unsigned lILo = cur.interLoMask;
+        const unsigned lIHi = (splitVal > trackBox.dimmin[splitDim]) ? (cur.interHiMask | bit) : (cur.interHiMask & ~bit);
+
+        if (((lLo & lHi) == fullMask) || ((lILo & lIHi) == fullMask))
+        {
+            stack[sp++] = {cur.low, mid, cur.depth + 1,
+                static_cast<unsigned char>(lLo),
+                static_cast<unsigned char>(lHi),
+                static_cast<unsigned char>(lILo),
+                static_cast<unsigned char>(lIHi),
+                0};
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+template <typename DATA, unsigned DIM>
+inline float KDTreeLinkerAlgo<DATA, DIM>::pointBoxDistSq(const float queryPt[DIM], const KDTreeBoxT<DIM> &box)
+{
+    float d2 = 0.f;
+    for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+    {
+        const float q = queryPt[dimIdx];
+        if (q < box.dimmin[dimIdx])
+        {
+            const float diff = box.dimmin[dimIdx] - q;
+            d2 += diff * diff;
+        }
+        else if (q > box.dimmax[dimIdx])
+        {
+            const float diff = q - box.dimmax[dimIdx];
+            d2 += diff * diff;
+        }
+    }
+    return d2;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+template <typename DATA, unsigned DIM>
+template <typename Visitor>
+inline void KDTreeLinkerAlgo<DATA, DIM>::searchRadiusBox(const KDTreeBoxT<DIM> &trackBox, const float queryPt[DIM],
+    float &maxDist2Limit, Visitor visitLeaf) const
+{
+    const int nLeaves = static_cast<int>(leaves_.size());
+    if (0 == nLeaves)
+        return;
+
+    if (1 == nLeaves)
+    {
+        bool isInside = true;
+        const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[0];
+        for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+        {
+            const float thedim = leaf.dims[dimIdx];
+            isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
+        }
+        if (isInside)
+            visitLeaf(leaf);
+        return;
+    }
+
+    const unsigned fullMask = (1u << DIM) - 1u;
+    unsigned rootLoMask = 0u;
+    unsigned rootHiMask = 0u;
+    unsigned rootInterLoMask = 0u;
+    unsigned rootInterHiMask = 0u;
+
+    for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+    {
+        const unsigned bit = 1u << dimIdx;
+        if (rootRegion_.dimmin[dimIdx] >= trackBox.dimmin[dimIdx]) rootLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] <= trackBox.dimmax[dimIdx]) rootHiMask |= bit;
+        if (rootRegion_.dimmin[dimIdx] < trackBox.dimmax[dimIdx]) rootInterLoMask |= bit;
+        if (rootRegion_.dimmax[dimIdx] > trackBox.dimmin[dimIdx]) rootInterHiMask |= bit;
+    }
+
+    RadiusFrame stack[64];
+    int sp = 0;
+    stack[sp++] = {0, nLeaves, 0,
+        static_cast<unsigned char>(rootLoMask),
+        static_cast<unsigned char>(rootHiMask),
+        static_cast<unsigned char>(rootInterLoMask),
+        static_cast<unsigned char>(rootInterHiMask),
+        0, 1, rootRegion_};
+
+    while (sp > 0)
+    {
+        const RadiusFrame cur = stack[--sp];
+
+        if (!cur.isRoot)
+        {
+            if (pointBoxDistSq(queryPt, cur.box) > (maxDist2Limit * 1.0001f + 1e-3f))
+                continue;
+
+            if (cur.isFC)
+            {
+                if ((cur.high - cur.low) <= 8)
+                {
+                    for (int idx = cur.low; idx < cur.high; ++idx)
+                        visitLeaf(leaves_[idx]);
+                    continue;
+                }
+            }
+            else if ((cur.high - cur.low) == 1)
+            {
+                bool isInside = true;
+                const KDTreeNodeInfoT<DATA, DIM> &leaf = leaves_[cur.low];
+                for (unsigned dimIdx = 0; dimIdx < DIM; ++dimIdx)
+                {
+                    const float thedim = leaf.dims[dimIdx];
+                    isInside = isInside && thedim >= trackBox.dimmin[dimIdx] && thedim <= trackBox.dimmax[dimIdx];
+                }
+                if (isInside)
+                    visitLeaf(leaf);
+                continue;
+            }
+        }
+
+        const int mid = cur.low + ((cur.high - cur.low + 1) >> 1);
+        const unsigned splitDim = static_cast<unsigned>(cur.depth) % DIM;
+        const float splitVal = splitVals_[mid];
+        const unsigned bit = 1u << splitDim;
+        const float limitWithSlack = maxDist2Limit * 1.0001f + 1e-3f;
+
+        const unsigned rLo = (splitVal >= trackBox.dimmin[splitDim]) ? (cur.loMask | bit) : (cur.loMask & ~bit);
+        const unsigned rHi = cur.hiMask;
+        const unsigned rILo = (splitVal < trackBox.dimmax[splitDim]) ? (cur.interLoMask | bit) : (cur.interLoMask & ~bit);
+        const unsigned rIHi = cur.interHiMask;
+        const unsigned char rFC = (cur.isFC || ((rLo & rHi) == fullMask)) ? 1 : 0;
+
+        if (rFC || ((rILo & rIHi) == fullMask))
+        {
+            KDTreeBoxT<DIM> rightBox = cur.box;
+            rightBox.dimmin[splitDim] = splitVal;
+            if (!(pointBoxDistSq(queryPt, rightBox) > limitWithSlack))
+            {
+                stack[sp++] = {mid, cur.high, cur.depth + 1,
+                    static_cast<unsigned char>(rLo),
+                    static_cast<unsigned char>(rHi),
+                    static_cast<unsigned char>(rILo),
+                    static_cast<unsigned char>(rIHi),
+                    rFC, 0, rightBox};
+            }
+        }
+
+        const unsigned lLo = cur.loMask;
+        const unsigned lHi = (splitVal <= trackBox.dimmax[splitDim]) ? (cur.hiMask | bit) : (cur.hiMask & ~bit);
+        const unsigned lILo = cur.interLoMask;
+        const unsigned lIHi = (splitVal > trackBox.dimmin[splitDim]) ? (cur.interHiMask | bit) : (cur.interHiMask & ~bit);
+        const unsigned char lFC = (cur.isFC || ((lLo & lHi) == fullMask)) ? 1 : 0;
+
+        if (lFC || ((lILo & lIHi) == fullMask))
+        {
+            KDTreeBoxT<DIM> leftBox = cur.box;
+            leftBox.dimmax[splitDim] = splitVal;
+            if (!(pointBoxDistSq(queryPt, leftBox) > limitWithSlack))
+            {
+                stack[sp++] = {cur.low, mid, cur.depth + 1,
+                    static_cast<unsigned char>(lLo),
+                    static_cast<unsigned char>(lHi),
+                    static_cast<unsigned char>(lILo),
+                    static_cast<unsigned char>(lIHi),
+                    lFC, 0, leftBox};
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+template <typename DATA, unsigned DIM>
+inline void KDTreeLinkerAlgo<DATA, DIM>::findNearestNeighbour(const KDTreeNodeInfoT<DATA, DIM> &point,
+    const KDTreeNodeInfoT<DATA, DIM> *&result, float &distance) const
+{
+    result = nullptr;
+    distance = std::numeric_limits<float>::max();
+
+    if (!leaves_.empty())
+    {
+        const KDTreeNodeInfoT<DATA, DIM> *bestMatch = nullptr;
+        this->recNearestNeighbour(0, 0, static_cast<int>(leaves_.size()), point, bestMatch, distance);
 
         if (distance != std::numeric_limits<float>::max())
         {
-            result = &(best_match->info);
+            result = bestMatch;
             distance = std::sqrt(distance);
         }
     }
@@ -353,83 +670,35 @@ inline void KDTreeLinkerAlgo<DATA, DIM>::findNearestNeighbour(const KDTreeNodeIn
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline void KDTreeLinkerAlgo<DATA, DIM>::recNearestNeighbour(unsigned int depth, const KDTreeNodeT<DATA, DIM> *current,
-    const KDTreeNodeInfoT<DATA, DIM> &point, const KDTreeNodeT<DATA, DIM> *&best_match, float &best_dist)
+inline void KDTreeLinkerAlgo<DATA, DIM>::recNearestNeighbour(unsigned int depth, int low, int high,
+    const KDTreeNodeInfoT<DATA, DIM> &point, const KDTreeNodeInfoT<DATA, DIM> *&bestMatch, float &bestDist) const
 {
-    const unsigned int current_dim = depth % DIM;
-
-    if (current->left == nullptr && current->right == nullptr)
+    if ((high - low) == 1)
     {
-        best_match = current;
-        best_dist = this->dist2(point, best_match->info);
-        return;
-    }
-    else
-    {
-        const float dist_to_axis = point.dims[current_dim] - current->info.dims[current_dim];
-
-        if (dist_to_axis < 0.f)
+        const float d2 = this->dist2(point, leaves_[low]);
+        if (d2 < bestDist)
         {
-            this->recNearestNeighbour(depth + 1, current->left, point, best_match, best_dist);
-        }
-        else
-        {
-            this->recNearestNeighbour(depth + 1, current->right, point, best_match, best_dist);
-        }
-
-        // If we're here we're returned so best_dist is filled. Compare to this node and see if it's a better match. If it is, update result
-        const float dist_current = this->dist2(point, current->info);
-
-        if (dist_current < best_dist)
-        {
-            best_dist = dist_current;
-            best_match = current;
-        }
-
-        // Now we see if the radius to best crosses the splitting axis
-        if (best_dist > dist_to_axis * dist_to_axis)
-        {
-            // if it does we traverse the other side of the axis to check for a new best
-            const KDTreeNodeT<DATA, DIM> *check_best = best_match;
-            float check_dist = best_dist;
-
-            if (dist_to_axis < 0.f)
-            {
-                this->recNearestNeighbour(depth + 1, current->right, point, check_best, check_dist);
-            }
-            else
-            {
-                this->recNearestNeighbour(depth + 1, current->left, point, check_best, check_dist);
-            }
-
-            if (check_dist < best_dist)
-            {
-                best_dist = check_dist;
-                best_match = check_best;
-            }
+            bestDist = d2;
+            bestMatch = &leaves_[low];
         }
         return;
     }
-}
 
-//------------------------------------------------------------------------------------------------------------------------------------------
+    const unsigned int currentDim = depth % DIM;
+    const int mid = low + ((high - low + 1) >> 1);
+    const float distToAxis = point.dims[currentDim] - splitVals_[mid];
 
-template < typename DATA, unsigned DIM >
-inline void KDTreeLinkerAlgo<DATA, DIM>::addSubtree(const KDTreeNodeT<DATA, DIM> *current)
-{
-    // By construction, current can't be null
-    //assert(current != 0);
-
-    if ((current->left == nullptr) && (current->right == nullptr))
+    if (distToAxis < 0.f)
     {
-        // Leaf case
-        closestNeighbour->push_back(current->info);
+        this->recNearestNeighbour(depth + 1, low, mid, point, bestMatch, bestDist);
+        if (bestDist > (distToAxis * distToAxis))
+            this->recNearestNeighbour(depth + 1, mid, high, point, bestMatch, bestDist);
     }
     else
     {
-        // Node case
-        this->addSubtree(current->left);
-        this->addSubtree(current->right);
+        this->recNearestNeighbour(depth + 1, mid, high, point, bestMatch, bestDist);
+        if (bestDist > (distToAxis * distToAxis))
+            this->recNearestNeighbour(depth + 1, low, mid, point, bestMatch, bestDist);
     }
 }
 
@@ -440,41 +709,29 @@ inline float KDTreeLinkerAlgo<DATA, DIM>::dist2(const KDTreeNodeInfoT<DATA, DIM>
 {
     double d = 0.;
 
-    for (unsigned i = 0 ; i < DIM; ++i)
+    for (unsigned i = 0; i < DIM; ++i)
     {
         const double diff = a.dims[i] - b.dims[i];
         d += diff * diff;
     }
 
-    return (float)d;
+    return static_cast<float>(d);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline void KDTreeLinkerAlgo<DATA, DIM>::clearTree()
+inline bool KDTreeLinkerAlgo<DATA, DIM>::empty() const
 {
-    delete[] nodePool_;
-    nodePool_ = nullptr;
-    root_ = nullptr;
-    nodePoolSize_ = -1;
-    nodePoolPos_ = -1;
+    return leaves_.empty();
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template <typename DATA, unsigned DIM>
-inline bool KDTreeLinkerAlgo<DATA, DIM>::empty()
+inline int KDTreeLinkerAlgo<DATA, DIM>::size() const
 {
-    return (nodePoolPos_ == -1);
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-template <typename DATA, unsigned DIM>
-inline int KDTreeLinkerAlgo<DATA, DIM>::size()
-{
-    return (nodePoolPos_ + 1);
+    return leaves_.empty() ? 0 : static_cast<int>(2 * leaves_.size() - 1);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -482,68 +739,8 @@ inline int KDTreeLinkerAlgo<DATA, DIM>::size()
 template <typename DATA, unsigned DIM>
 inline void KDTreeLinkerAlgo<DATA, DIM>::clear()
 {
-    if (root_)
-        this->clearTree();
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-template <typename DATA, unsigned DIM>
-inline KDTreeNodeT<DATA, DIM> *KDTreeLinkerAlgo<DATA, DIM>::getNextNode()
-{
-    ++nodePoolPos_;
-
-    // The tree size is exactly 2 * nbrElts - 1 and this is the total allocated memory.
-    // If we have used more than that....there is a big problem.
-    //assert(nodePoolPos_ < nodePoolSize_);
-
-    return &(nodePool_[nodePoolPos_]);
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-template <typename DATA, unsigned DIM>
-inline KDTreeNodeT<DATA, DIM> *KDTreeLinkerAlgo<DATA, DIM>::recBuild(int low, int high, int depth, const KDTreeBoxT<DIM> &region)
-{
-    const int portionSize = high - low;
-
-    // By construction, portionSize > 0 can't happen.
-    //assert(portionSize > 0);
-
-    if (portionSize == 1)
-    {
-        // Leaf case
-        KDTreeNodeT<DATA, DIM> *leaf = this->getNextNode();
-        leaf->setAttributs(region, (*initialEltList)[low]);
-        return leaf;
-    }
-    else
-    {
-        // The even depth is associated to dim1 dimension, the odd one to dim2 dimension
-        int medianId = this->medianSearch(low, high, depth);
-
-        // We create the node
-        KDTreeNodeT<DATA, DIM> *node = this->getNextNode();
-        node->setAttributs(region);
-        node->info = (*initialEltList)[medianId];
-
-        // Here we split into 2 halfplanes the current plane
-        KDTreeBoxT<DIM> leftRegion = region;
-        KDTreeBoxT<DIM> rightRegion = region;
-
-        const unsigned thedim = depth % DIM;
-        auto medianVal = (*initialEltList)[medianId].dims[thedim];
-        leftRegion.dimmax[thedim] = medianVal;
-        rightRegion.dimmin[thedim] = medianVal;
-
-        ++depth;
-        ++medianId;
-
-        // We recursively build the son nodes
-        node->left = this->recBuild(low, medianId, depth, leftRegion);
-        node->right = this->recBuild(medianId, high, depth, rightRegion);
-        return node;
-    }
+    std::vector<KDTreeNodeInfoT<DATA, DIM> >().swap(leaves_);
+    std::vector<float>().swap(splitVals_);
 }
 
 } // namespace lc_content

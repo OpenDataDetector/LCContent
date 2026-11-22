@@ -11,18 +11,14 @@
 namespace lc_content
 {
 
-std::pair<float, float> minmax(const float a, const float b)
-{
-    return ((b < a) ? std::pair<float, float>(b, a) : std::pair<float, float>(a, b));
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
 template<>
 KDTreeCube fill_and_bound_3d_kd_tree<const pandora::Track>(const pandora::Algorithm *const /*caller*/, const MANAGED_CONTAINER<const pandora::Track *> &points,
     std::vector<KDTreeNodeInfoT<const pandora::Track*, 3> > &nodes, bool passthru)
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
+
+    if (passthru)
+        nodes.reserve(nodes.size() + points.size());
 
     unsigned i = 0;
 
@@ -52,7 +48,7 @@ KDTreeCube fill_and_bound_3d_kd_tree<const pandora::Track>(const pandora::Algori
         ++i;
     }
 
-    return KDTreeCube(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2],maxpos[2]);
+    return KDTreeCube(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2], maxpos[2]);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -61,6 +57,9 @@ KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller
     std::vector<KDTreeNodeInfoT<const pandora::CaloHit*, 4> > &nodes, bool passthru)
 {
     std::array<float, 4> minpos{ {0.f, 0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f, 0.f} };
+
+    if (passthru)
+        nodes.reserve(nodes.size() + points.size());
 
     unsigned i = 0;
 
@@ -94,40 +93,6 @@ KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller
     }
 
     return KDTreeTesseract(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2], maxpos[2], minpos[3], maxpos[3]);
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-KDTreeCube build_3d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span)
-{
-    const pandora::CartesianVector &pos = point->GetPositionVector();
-
-    const auto x_side = minmax(pos.GetX() + x_span, pos.GetX() - x_span);
-    const auto y_side = minmax(pos.GetY() + y_span, pos.GetY() - y_span);
-    const auto z_side = minmax(pos.GetZ() + z_span, pos.GetZ() - z_span);
-
-    return KDTreeCube(x_side.first, x_side.second, y_side.first, y_side.second, z_side.first, z_side.second);
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-KDTreeTesseract build_4d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span,
-    const float search_layer)
-{
-    return build_4d_kd_search_region(point->GetPositionVector(), x_span, y_span, z_span, search_layer);
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-KDTreeTesseract build_4d_kd_search_region(const pandora::CartesianVector &pos, const float x_span, const float y_span, const float z_span,
-    const float search_layer)
-{
-    const auto x_side = minmax(pos.GetX() + x_span, pos.GetX() - x_span);
-    const auto y_side = minmax(pos.GetY() + y_span, pos.GetY() - y_span);
-    const auto z_side = minmax(pos.GetZ() + z_span, pos.GetZ() - z_span);
-    const auto layer_side = minmax(search_layer + 0.5f, search_layer - 0.5f);
-
-    return KDTreeTesseract(x_side.first, x_side.second, y_side.first, y_side.second, z_side.first, z_side.second, layer_side.first, layer_side.second);
 }
 
 } // namespace lc_content

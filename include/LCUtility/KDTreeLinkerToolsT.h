@@ -16,7 +16,10 @@
 
 #include "Pandora/PandoraInternal.h"
 
+#include <algorithm>
 #include <array>
+#include <utility>
+#include <vector>
 
 namespace pandora { class Algorithm; }
 
@@ -146,7 +149,10 @@ public:
  * 
  *  @return minmax
  */
-std::pair<float,float> minmax(const float a, const float b);
+inline std::pair<float, float> minmax(const float a, const float b)
+{
+    return ((b < a) ? std::pair<float, float>(b, a) : std::pair<float, float>(a, b));
+}
 
 /**
  *  @brief  fill_and_bound_3d_kd_tree
@@ -200,6 +206,25 @@ KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller
 /**
  *  @brief  build_3d_kd_search_region
  * 
+ *  @param  pos
+ *  @param  x_span
+ *  @param  y_span
+ *  @param  z_span
+ * 
+ *  @return KDTreeCube
+ */
+inline KDTreeCube build_3d_kd_search_region(const pandora::CartesianVector &pos, const float x_span, const float y_span, const float z_span)
+{
+    const auto x_side = minmax(pos.GetX() + x_span, pos.GetX() - x_span);
+    const auto y_side = minmax(pos.GetY() + y_span, pos.GetY() - y_span);
+    const auto z_side = minmax(pos.GetZ() + z_span, pos.GetZ() - z_span);
+
+    return KDTreeCube(x_side.first, x_side.second, y_side.first, y_side.second, z_side.first, z_side.second);
+}
+
+/**
+ *  @brief  build_3d_kd_search_region
+ * 
  *  @param  point
  *  @param  x_span
  *  @param  y_span
@@ -207,20 +232,10 @@ KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller
  * 
  *  @return KDTreeCube
  */
-KDTreeCube build_3d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span);
-
-/**
- *  @brief  build_4d_kd_search_region
- * 
- *  @param  point
- *  @param  x_span
- *  @param  y_span
- *  @param  z_span
- *  @param  search_layer
- * 
- *  @return KDTreeTesseract
- */
-KDTreeTesseract build_4d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span, const float search_layer);
+inline KDTreeCube build_3d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span)
+{
+    return build_3d_kd_search_region(point->GetPositionVector(), x_span, y_span, z_span);
+}
 
 /**
  *  @brief  build_4d_kd_search_region
@@ -233,7 +248,33 @@ KDTreeTesseract build_4d_kd_search_region(const pandora::CaloHit *const point, c
  * 
  *  @return KDTreeTesseract
  */
-KDTreeTesseract build_4d_kd_search_region(const pandora::CartesianVector &pos, const float x_span, const float y_span, const float z_span, const float search_layer);
+inline KDTreeTesseract build_4d_kd_search_region(const pandora::CartesianVector &pos, const float x_span, const float y_span, const float z_span,
+    const float search_layer)
+{
+    const auto x_side = minmax(pos.GetX() + x_span, pos.GetX() - x_span);
+    const auto y_side = minmax(pos.GetY() + y_span, pos.GetY() - y_span);
+    const auto z_side = minmax(pos.GetZ() + z_span, pos.GetZ() - z_span);
+    const auto layer_side = minmax(search_layer + 0.5f, search_layer - 0.5f);
+
+    return KDTreeTesseract(x_side.first, x_side.second, y_side.first, y_side.second, z_side.first, z_side.second, layer_side.first, layer_side.second);
+}
+
+/**
+ *  @brief  build_4d_kd_search_region
+ * 
+ *  @param  point
+ *  @param  x_span
+ *  @param  y_span
+ *  @param  z_span
+ *  @param  search_layer
+ * 
+ *  @return KDTreeTesseract
+ */
+inline KDTreeTesseract build_4d_kd_search_region(const pandora::CaloHit *const point, const float x_span, const float y_span, const float z_span,
+    const float search_layer)
+{
+    return build_4d_kd_search_region(point->GetPositionVector(), x_span, y_span, z_span, search_layer);
+}
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -250,7 +291,7 @@ template<typename... Ts>
 inline KDTreeBoxT<DIM>::KDTreeBoxT(Ts... dimargs)
 {
     static_assert(sizeof...(dimargs) == 2 * DIM, "Constructor requires 2*DIM args");
-    std::vector<float> dims = {dimargs...};
+    const float dims[2 * DIM] = { static_cast<float>(dimargs)... };
 
     for (unsigned i = 0; i < DIM; ++i)
     {
@@ -274,7 +315,7 @@ template<typename DATA, unsigned DIM>
 template<typename... Ts>
 inline KDTreeNodeInfoT<DATA, DIM>::KDTreeNodeInfoT(const DATA &d, Ts... dimargs) : 
     data(d),
-    dims{ {dimargs...} }
+    dims{ { static_cast<float>(dimargs)... } }
 {
 }
 
@@ -332,6 +373,7 @@ KDTreeCube fill_and_bound_3d_kd_tree(const MANAGED_CONTAINER<const T*> &points, 
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
 
+    nodes.reserve(nodes.size() + points.size());
     unsigned i = 0;
 
     for (const T *const point : points)
@@ -367,6 +409,7 @@ KDTreeCube fill_and_bound_3d_kd_tree_by_index(const std::vector<const T*> &point
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
 
+    nodes.reserve(nodes.size() + points.size());
     unsigned i = 0;
 
     for (const T *const point : points)
@@ -402,6 +445,9 @@ KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller, con
     std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes, bool passthru)
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
+
+    if (passthru)
+        nodes.reserve(nodes.size() + points.size());
 
     unsigned i = 0;
 
