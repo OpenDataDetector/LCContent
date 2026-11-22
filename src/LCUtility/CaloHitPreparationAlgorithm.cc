@@ -11,6 +11,9 @@
 #include "LCUtility/CaloHitPreparationAlgorithm.h"
 #include "LCUtility/KDTreeLinkerAlgoT.h"
 
+#include <algorithm>
+#include <cmath>
+
 using namespace pandora;
 
 namespace lc_content
@@ -26,18 +29,16 @@ CaloHitPreparationAlgorithm::CaloHitPreparationAlgorithm() :
     m_isolationMaxNearbyHits(2),
     m_mipLikeMipCut(5.f),
     m_mipNCellsForNearbyHit(2),
-    m_mipMaxNearbyHits(1),
-    m_hitNodes4D(new std::vector<HitKDNode4D>),
-    m_hitsKdTree4D(new HitKDTree4D)
+    m_mipMaxNearbyHits(1)
 {
+    for (unsigned int i = 0; i < 16u; ++i)
+        m_isFineGranularity[i] = -1;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 CaloHitPreparationAlgorithm::~CaloHitPreparationAlgorithm()
 {
-    delete m_hitNodes4D;
-    delete m_hitsKdTree4D;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -46,24 +47,30 @@ StatusCode CaloHitPreparationAlgorithm::Run()
 {
     try
     {
+        for (unsigned int i = 0; i < 16u; ++i)
+            m_isFineGranularity[i] = -1;
+
         const CaloHitList *pCaloHitList(NULL);
         PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pCaloHitList));
 
-        this->InitializeKDTree(pCaloHitList);
-
         OrderedCaloHitList orderedCaloHitList;
         PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, orderedCaloHitList.Add(*pCaloHitList));
+
+        this->InitializeKDTree(orderedCaloHitList);
 
         for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
         {
             for (CaloHitList::iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
             {
-                this->CalculateCaloHitProperties(*hitIter, orderedCaloHitList);
+                this->CalculateCaloHitProperties(*hitIter);
             }
         }
+
+        std::vector<HitKDTree3D>().swap(m_layerKdTrees);
     }
     catch (StatusCodeException &statusCodeException)
     {
+        std::vector<HitKDTree3D>().swap(m_layerKdTrees);
         std::cout << "CaloHitPreparationAlgorithm: Failed to calculate calo hit properties, " << statusCodeException.ToString() << std::endl;
         return statusCodeException.GetStatusCode();
     }
@@ -73,18 +80,29 @@ StatusCode CaloHitPreparationAlgorithm::Run()
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void CaloHitPreparationAlgorithm::InitializeKDTree(const CaloHitList *const pCaloHitList) 
+void CaloHitPreparationAlgorithm::InitializeKDTree(const OrderedCaloHitList &orderedCaloHitList)
 {
-    m_hitsKdTree4D->clear();
-    m_hitNodes4D->clear();
-    KDTreeTesseract hitsBoundingRegion4D = fill_and_bound_4d_kd_tree(this, *pCaloHitList, *m_hitNodes4D, true);
-    m_hitsKdTree4D->build(*m_hitNodes4D, hitsBoundingRegion4D);
-    m_hitNodes4D->clear();
+    std::vector<HitKDTree3D>().swap(m_layerKdTrees);
+
+    if (orderedCaloHitList.empty())
+        return;
+
+    const unsigned int maxLayer(orderedCaloHitList.rbegin()->first);
+    m_layerKdTrees.resize(maxLayer + 1u);
+
+    std::vector<HitKDNode3D> layerNodes;
+
+    for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+    {
+        layerNodes.clear();
+        const KDTreeCube layerBounds(fill_and_bound_3d_kd_tree(*(iter->second), layerNodes));
+        m_layerKdTrees[iter->first].build(layerNodes, layerBounds);
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void CaloHitPreparationAlgorithm::CalculateCaloHitProperties(const CaloHit *const pCaloHit, const OrderedCaloHitList &orderedCaloHitList)
+void CaloHitPreparationAlgorithm::CalculateCaloHitProperties(const CaloHit *const pCaloHit)
 {
     // Calculate number of adjacent pseudolayers to examine
     const unsigned int pseudoLayer(pCaloHit->GetPseudoLayer());
@@ -98,15 +116,15 @@ void CaloHitPreparationAlgorithm::CalculateCaloHitProperties(const CaloHit *cons
     // Loop over adjacent pseudolayers
     for (unsigned int iPseudoLayer = isolationMinLayer; iPseudoLayer <= isolationMaxLayer; ++iPseudoLayer)
     {
-        OrderedCaloHitList::const_iterator adjacentPseudoLayerIter = orderedCaloHitList.find(iPseudoLayer);
-
-        if (orderedCaloHitList.end() == adjacentPseudoLayerIter)
+        if ((iPseudoLayer >= m_layerKdTrees.size()) || m_layerKdTrees[iPseudoLayer].empty())
             continue;
 
         // IsIsolated flag
         if (isIsolated && (isolationMinLayer <= iPseudoLayer) && (isolationMaxLayer >= iPseudoLayer))
         {
-            isolationNearbyHits += this->IsolationCountNearbyHits(iPseudoLayer, pCaloHit);
+            const unsigned int maxNeeded((m_isolationMaxNearbyHits > isolationNearbyHits) ? (m_isolationMaxNearbyHits - isolationNearbyHits) : 0u);
+            if (maxNeeded > 0u)
+                isolationNearbyHits += this->IsolationCountNearbyHits(iPseudoLayer, pCaloHit, maxNeeded);
             isIsolated = isolationNearbyHits < m_isolationMaxNearbyHits;
         }
 
@@ -150,42 +168,52 @@ void CaloHitPreparationAlgorithm::CalculateCaloHitProperties(const CaloHit *cons
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-unsigned int CaloHitPreparationAlgorithm::IsolationCountNearbyHits(unsigned int searchLayer, const CaloHit *const pCaloHit)
+unsigned int CaloHitPreparationAlgorithm::IsolationCountNearbyHits(unsigned int searchLayer, const CaloHit *const pCaloHit, unsigned int maxCountNeeded)
 {
     const CartesianVector &positionVector(pCaloHit->GetPositionVector());
     const float positionMagnitudeSquared(positionVector.GetMagnitudeSquared());
-    const float isolationCutDistanceSquared((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pCaloHit->GetHitType()) <= FINE) ?
-        m_isolationCutDistanceFine2 : m_isolationCutDistanceCoarse2);
+
+    const HitType hitType(pCaloHit->GetHitType());
+    const unsigned int htIdx(static_cast<unsigned int>(hitType));
+    bool isFine(false);
+    if (htIdx < 16u)
+    {
+        if (m_isFineGranularity[htIdx] < 0)
+            m_isFineGranularity[htIdx] = (PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(hitType) <= FINE) ? 1 : 0;
+        isFine = (m_isFineGranularity[htIdx] != 0);
+    }
+    else
+    {
+        isFine = (PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(hitType) <= FINE);
+    }
+
+    const float isolationCutDistanceSquared(isFine ? m_isolationCutDistanceFine2 : m_isolationCutDistanceCoarse2);
+    const float searchDistance(m_isolationSearchSafetyFactor * std::sqrt(isolationCutDistanceSquared));
+    const KDTreeCube searchRegionHits(build_3d_kd_search_region(pCaloHit, searchDistance, searchDistance, searchDistance));
 
     unsigned int nearbyHitsFound = 0;
 
-    // construct the kd tree search
-    CaloHitList nearby_hits;
-    const float searchDistance(m_isolationSearchSafetyFactor * std::sqrt(isolationCutDistanceSquared));
-    KDTreeTesseract searchRegionHits = build_4d_kd_search_region(pCaloHit, searchDistance, searchDistance, searchDistance, searchLayer);
-
-    std::vector<HitKDNode4D> found;
-    m_hitsKdTree4D->search(searchRegionHits, found);
-
-    for (const auto &hit : found)
+    m_layerKdTrees[searchLayer].searchUntil(searchRegionHits, [&](const HitKDNode3D &node) -> bool
     {
-        nearby_hits.push_back(hit.data);
-    }
+        const CaloHit *const pOtherHit(node.data);
+        if (pCaloHit == pOtherHit)
+            return true;
 
-    for (CaloHitList::const_iterator iter = nearby_hits.begin(), iterEnd = nearby_hits.end(); iter != iterEnd; ++iter)
-    {
-        if (pCaloHit == *iter)
-            continue;
-
-        const CartesianVector positionDifference(positionVector - (*iter)->GetPositionVector());
+        const CartesianVector positionDifference(positionVector - pOtherHit->GetPositionVector());
         const CartesianVector crossProduct(positionVector.GetCrossProduct(positionDifference));
 
         if (positionDifference.GetMagnitudeSquared() > m_isolationCaloHitMaxSeparation2)
-            continue;
+            return true;
 
         if ((crossProduct.GetMagnitudeSquared() / positionMagnitudeSquared) < isolationCutDistanceSquared)
+        {
             ++nearbyHitsFound;
-    }
+            if (nearbyHitsFound >= maxCountNeeded)
+                return false;
+        }
+
+        return true;
+    });
 
     return nearbyHitsFound;
 }
@@ -195,35 +223,31 @@ unsigned int CaloHitPreparationAlgorithm::IsolationCountNearbyHits(unsigned int 
 unsigned int CaloHitPreparationAlgorithm::MipCountNearbyHits(unsigned int searchLayer, const CaloHit *const pCaloHit)
 {
     const float mipNCellsForNearbyHit(m_mipNCellsForNearbyHit + 0.5f);
+    const float cellLengthScale(pCaloHit->GetCellLengthScale());
+    const float cellCut(mipNCellsForNearbyHit * cellLengthScale);
 
     unsigned int nearbyHitsFound = 0;
     const CartesianVector &positionVector(pCaloHit->GetPositionVector());
     const bool isHitInBarrelRegion(pCaloHit->GetHitRegion() == BARREL);
 
-    // construct the kd tree search
-    CaloHitList nearby_hits;
     const float searchDistance(std::sqrt(m_caloHitMaxSeparation2));
-    KDTreeTesseract searchRegionHits = build_4d_kd_search_region(pCaloHit, searchDistance, searchDistance, searchDistance, searchLayer);
+    const float xySpan(std::min(searchDistance, cellCut * 1.0001f + 1e-2f));
+    const float zSpan(isHitInBarrelRegion ? xySpan : searchDistance);
+    const KDTreeCube searchRegionHits(build_3d_kd_search_region(pCaloHit, xySpan, xySpan, zSpan));
 
-    std::vector<HitKDNode4D> found;
-    m_hitsKdTree4D->search(searchRegionHits, found);
+    const unsigned int maxAllowed(m_mipMaxNearbyHits);
+    const float maxSep2(m_caloHitMaxSeparation2);
 
-    for (const auto &hit : found)
+    m_layerKdTrees[searchLayer].searchUntil(searchRegionHits, [&](const HitKDNode3D &node) -> bool
     {
-        nearby_hits.push_back(hit.data);
-    }
+        const CaloHit *const pOtherHit(node.data);
+        if (pCaloHit == pOtherHit)
+            return true;
 
-    for (CaloHitList::const_iterator iter = nearby_hits.begin(), iterEnd = nearby_hits.end(); iter != iterEnd; ++iter)
-    {
-        if (pCaloHit == *iter)
-            continue;
+        const CartesianVector positionDifference(positionVector - pOtherHit->GetPositionVector());
 
-        const CartesianVector positionDifference(positionVector - (*iter)->GetPositionVector());
-
-        if (positionDifference.GetMagnitudeSquared() > m_caloHitMaxSeparation2)
-            continue;
-
-        const float cellLengthScale(pCaloHit->GetCellLengthScale());
+        if (positionDifference.GetMagnitudeSquared() > maxSep2)
+            return true;
 
         if (isHitInBarrelRegion)
         {
@@ -232,18 +256,28 @@ unsigned int CaloHitPreparationAlgorithm::MipCountNearbyHits(unsigned int search
             const float dZ(std::fabs(positionDifference.GetZ()));
             const float dPhi(std::sqrt(dX * dX + dY * dY));
 
-            if ((dZ < (mipNCellsForNearbyHit * cellLengthScale)) && (dPhi < (mipNCellsForNearbyHit * cellLengthScale)))
+            if ((dZ < cellCut) && (dPhi < cellCut))
+            {
                 ++nearbyHitsFound;
+                if (nearbyHitsFound > maxAllowed)
+                    return false;
+            }
         }
         else
         {
             const float dX(std::fabs(positionDifference.GetX()));
             const float dY(std::fabs(positionDifference.GetY()));
 
-            if ((dX < (mipNCellsForNearbyHit * cellLengthScale)) && (dY < (mipNCellsForNearbyHit * cellLengthScale)))
+            if ((dX < cellCut) && (dY < cellCut))
+            {
                 ++nearbyHitsFound;
+                if (nearbyHitsFound > maxAllowed)
+                    return false;
+            }
         }
-    }
+
+        return true;
+    });
 
     return nearbyHitsFound;
 }
