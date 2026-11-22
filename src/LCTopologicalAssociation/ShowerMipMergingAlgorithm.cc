@@ -13,6 +13,12 @@
 
 #include "LCTopologicalAssociation/ShowerMipMergingAlgorithm.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <vector>
+
 using namespace pandora;
 
 namespace lc_content
@@ -40,8 +46,8 @@ StatusCode ShowerMipMergingAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
-    // Apply preselection and order clusters by inner layer
     ClusterVector clusterVector;
+    clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         const Cluster *const pCluster = *iter;
@@ -55,88 +61,134 @@ StatusCode ShowerMipMergingAlgorithm::Run()
         clusterVector.push_back(pCluster);
     }
 
+    const size_t nClusters(clusterVector.size());
+    if (nClusters < 2u)
+        return STATUS_CODE_SUCCESS;
+
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Loop over all candidate parent clusters
-    for (ClusterVector::const_iterator iterI = clusterVector.begin(); iterI != clusterVector.end(); ++iterI)
-    {
-        const Cluster *const pParentCluster = *iterI;
+    std::vector<std::pair<CartesianVector, float> > spheres;
+    spheres.reserve(nClusters);
+    std::vector<unsigned int> innerLayers(nClusters, 0u);
+    std::vector<unsigned int> outerLayers(nClusters, 0u);
 
-        // Check to see if cluster has already been changed
+    for (size_t k = 0; k < nClusters; ++k)
+    {
+        const Cluster *const pClu(clusterVector[k]);
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
+        spheres.push_back(std::make_pair(centre, radius));
+        innerLayers[k] = pClu->GetInnerPseudoLayer();
+        outerLayers[k] = pClu->GetOuterPseudoLayer();
+    }
+
+    const float maxCentroidDiffWithSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
+    const float maxCentroidDiffSq(maxCentroidDiffWithSlack * maxCentroidDiffWithSlack);
+
+    size_t i(0u);
+    while (i < nClusters)
+    {
+        const Cluster *const pParentCluster(clusterVector[i]);
+
         if (NULL == pParentCluster)
+        {
+            ++i;
             continue;
+        }
 
         if ((pParentCluster->GetMipFraction() - m_mipFractionCut) < std::numeric_limits<float>::epsilon())
+        {
+            ++i;
             continue;
+        }
 
         if (pParentCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInCluster)
+        {
+            ++i;
             continue;
+        }
 
         if (!pParentCluster->GetFitToAllHitsResult().IsFitSuccessful() || (pParentCluster->GetFitToAllHitsResult().GetRms() > m_fitToAllHitsRmsCut))
+        {
+            ++i;
             continue;
+        }
 
-        // Calculate properties to compare with possible daughter clusters
         ClusterFitResult parentClusterFitResult;
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitEnd(pParentCluster, m_nPointsToFit, parentClusterFitResult))
+        {
+            ++i;
             continue;
+        }
 
-        const unsigned int parentInnerLayer(pParentCluster->GetInnerPseudoLayer());
-        const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
+        const unsigned int parentInnerLayer(innerLayers[i]);
+        const unsigned int parentOuterLayer(outerLayers[i]);
+        const unsigned int projEndLayer(parentOuterLayer + m_nFitProjectionLayers);
         const CartesianVector parentOuterCentroid(pParentCluster->GetCentroid(parentOuterLayer));
+        const CartesianVector &fitIntercept(parentClusterFitResult.GetIntercept());
+        const CartesianVector &fitDirection(parentClusterFitResult.GetDirection());
 
         float minDistanceToCentroid(m_maxDistanceToClosestCentroid);
-        ClusterVector::iterator bestDaughterClusterIter(clusterVector.end());
+        int bestDaughterIdx(-1);
         float bestDaughterClusterEnergy(std::numeric_limits<float>::max());
 
-        // Compare this mip candidate cluster with all other clusters
-        for (ClusterVector::iterator iterJ = clusterVector.begin(); iterJ != clusterVector.end(); ++iterJ)
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pDaughterCluster = *iterJ;
+            const Cluster *const pDaughterCluster(clusterVector[j]);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pDaughterCluster) || (pParentCluster == pDaughterCluster))
+            if ((NULL == pDaughterCluster) || (i == j))
                 continue;
 
-            // Check mip candidate cluster has origin closest to IP
-            const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-
-            if (daughterInnerLayer < parentInnerLayer)
+            const unsigned int daughterInnerLayer(innerLayers[j]);
+            if ((daughterInnerLayer < parentInnerLayer) || (daughterInnerLayer > projEndLayer) || (outerLayers[j] < parentOuterLayer))
                 continue;
 
-            // Cut on physical separation of clusters
+            const std::pair<CartesianVector, float> &daughterSphere(spheres[j]);
+            const float maxCylDist(m_maxDistanceToClosestHit + daughterSphere.second * 1.0001f + 1e-2f);
+            if ((daughterSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
+                continue;
+
             const CartesianVector centroidDifference(parentOuterCentroid - pDaughterCluster->GetCentroid(daughterInnerLayer));
+            if (centroidDifference.GetMagnitudeSquared() > maxCentroidDiffSq)
+                continue;
 
             if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
                 continue;
 
-            // Cut on distance between projected fit result and nearest cluster hit
-            const float distanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(parentClusterFitResult, pDaughterCluster, parentOuterLayer,
-                parentOuterLayer + m_nFitProjectionLayers));
+            const float distanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(parentClusterFitResult, pDaughterCluster,
+                parentOuterLayer, projEndLayer));
 
             if (distanceToClosestHit > m_maxDistanceToClosestHit)
                 continue;
 
-            // Also cut on distance between projected fit result and nearest cluster centroid
             const float distanceToClosestCentroid(ClusterHelper::GetDistanceToClosestCentroid(parentClusterFitResult, pDaughterCluster,
-                parentOuterLayer, parentOuterLayer + m_nFitProjectionLayers));
+                parentOuterLayer, projEndLayer));
 
             const float daughterClusterEnergy(pDaughterCluster->GetHadronicEnergy());
 
             if ((distanceToClosestCentroid < minDistanceToCentroid) ||
                 ((distanceToClosestCentroid == minDistanceToCentroid) && (daughterClusterEnergy < bestDaughterClusterEnergy)))
             {
-                bestDaughterClusterIter = iterJ;
+                bestDaughterIdx = static_cast<int>(j);
                 minDistanceToCentroid = distanceToClosestCentroid;
                 bestDaughterClusterEnergy = daughterClusterEnergy;
             }
         }
 
-        if (bestDaughterClusterIter != clusterVector.end())
+        if (bestDaughterIdx >= 0)
         {
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, *bestDaughterClusterIter));
-            *bestDaughterClusterIter = NULL;
-            --iterI;
+            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, clusterVector[bestDaughterIdx]));
+            clusterVector[bestDaughterIdx] = NULL;
+
+            float updatedRadius(0.f);
+            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pParentCluster, updatedRadius));
+            spheres[i] = std::make_pair(updatedCentre, updatedRadius);
+            innerLayers[i] = pParentCluster->GetInnerPseudoLayer();
+            outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
+            continue;
         }
+
+        ++i;
     }
 
     return STATUS_CODE_SUCCESS;

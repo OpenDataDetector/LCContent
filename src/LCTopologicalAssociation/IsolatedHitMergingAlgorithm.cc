@@ -15,13 +15,107 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
-#include <utility>
+#include <limits>
+#include <unordered_set>
+#include <vector>
 
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    struct HostClusterInfo
+    {
+        const Cluster                  *pCluster;
+        CartesianVector                 centre;
+        float                           radius;
+        CartesianVector                 initialDir;
+        unsigned int                    nCaloHits;
+        uint8_t                         inInputList;
+        uint8_t                         centroidsReady;
+        std::vector<CartesianVector>    centroids;
+
+        HostClusterInfo(const Cluster *const pClu, const uint8_t inInp) :
+            pCluster(pClu),
+            centre(0.f, 0.f, 0.f),
+            radius(0.f),
+            initialDir(0.f, 0.f, 0.f),
+            nCaloHits(pClu->GetNCaloHits()),
+            inInputList(inInp),
+            centroidsReady(0u)
+        {
+        }
+
+        void EnsureCentroids()
+        {
+            if (0u != centroidsReady)
+                return;
+
+            centroidsReady = 1u;
+            const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+            if (ohl.empty())
+                return;
+
+            initialDir = pCluster->GetInitialDirection();
+            centroids.reserve(ohl.size());
+
+            float sumX(0.f), sumY(0.f), sumZ(0.f);
+            for (OrderedCaloHitList::const_iterator iter = ohl.begin(), iterEnd = ohl.end(); iter != iterEnd; ++iter)
+            {
+                const CartesianVector c(pCluster->GetCentroid(iter->first));
+                centroids.push_back(c);
+                sumX += c.GetX();
+                sumY += c.GetY();
+                sumZ += c.GetZ();
+            }
+
+            const float invN(1.f / static_cast<float>(centroids.size()));
+            centre = CartesianVector(sumX * invN, sumY * invN, sumZ * invN);
+            float maxDist2(0.f);
+            for (size_t i = 0, iEnd = centroids.size(); i < iEnd; ++i)
+            {
+                const float d2(centre.GetDistanceSquared(centroids[i]));
+                if (d2 > maxDist2)
+                    maxDist2 = d2;
+            }
+            radius = std::sqrt(maxDist2);
+        }
+    };
+
+    inline float EvaluateDistanceToHost(const HostClusterInfo &hInfo, const CaloHit *const pCaloHit,
+        const float minCosOpeningAngle, const float maxAllowedDist)
+    {
+        if (hInfo.centroids.empty())
+        {
+            if (pCaloHit->GetExpectedDirection().GetCosOpeningAngle(hInfo.pCluster->GetInitialDirection()) < minCosOpeningAngle)
+                return std::numeric_limits<float>::max();
+            return std::numeric_limits<float>::max();
+        }
+
+        if (pCaloHit->GetExpectedDirection().GetCosOpeningAngle(hInfo.initialDir) < minCosOpeningAngle)
+            return std::numeric_limits<float>::max();
+
+        const CartesianVector &hitPosition(pCaloHit->GetPositionVector());
+        float minDistanceSquared(std::numeric_limits<float>::max());
+
+        for (size_t i = 0, iEnd = hInfo.centroids.size(); i < iEnd; ++i)
+        {
+            const float distanceSquared((hInfo.centroids[i] - hitPosition).GetMagnitudeSquared());
+            if (distanceSquared < minDistanceSquared)
+                minDistanceSquared = distanceSquared;
+        }
+
+        const float slackBound(maxAllowedDist * 1.0001f + 1e-3f);
+        if (minDistanceSquared > (slackBound * slackBound))
+            return std::numeric_limits<float>::max();
+
+        return std::sqrt(minDistanceSquared);
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
 
 IsolatedHitMergingAlgorithm::IsolatedHitMergingAlgorithm() :
     m_shouldUseCurrentClusterList(true),
@@ -35,9 +129,10 @@ IsolatedHitMergingAlgorithm::IsolatedHitMergingAlgorithm() :
 
 StatusCode IsolatedHitMergingAlgorithm::Run()
 {
-    // HACK
     const ClusterList *pInputClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pInputClusterList));
+
+    std::unordered_set<const Cluster *> inputClusterSet(pInputClusterList->begin(), pInputClusterList->end());
 
     // Read specified lists of input clusters
     ClusterList clusterList;
@@ -64,77 +159,69 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
         }
     }
 
-    // Create a vector of input clusters, ordered by inner layer
     ClusterVector clusterVector(clusterList.begin(), clusterList.end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Pre-compute cluster bounding spheres so the per-hit O(N_clusters) GetDistanceToHit scans below can skip
-    // clusters too far to recombine. GetDistanceToHit returns the closest hit-to-layer-centroid distance, which
-    // is at least (|hit - cluster centre| - cluster radius); if that already exceeds m_maxRecombinationDistance
-    // the cluster cannot host the hit and is skipped before the expensive per-layer scan. AddIsolatedToCluster
-    // does not change a cluster's ordered (non-isolated) hit list, so the spheres stay valid throughout - the
-    // result is identical.
-    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
-    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    const size_t nClusters(clusterVector.size());
+    std::vector<HostClusterInfo> hostInfos;
+    hostInfos.reserve(nClusters);
+
+    for (size_t k = 0; k < nClusters; ++k)
     {
-        float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
-        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+        const Cluster *const pClu(clusterVector[k]);
+        const uint8_t inInp((inputClusterSet.find(pClu) != inputClusterSet.end()) ? 1u : 0u);
+        hostInfos.push_back(HostClusterInfo(pClu, inInp));
     }
 
     // FIRST PART - find "small" clusters, below threshold number of calo hits, delete them and associate hits with other clusters
-    for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
+    CaloHitList caloHitList;
+    for (size_t i = 0; i < nClusters; ++i)
     {
-        const Cluster *const pClusterToDelete = *iterI;
+        HostClusterInfo &delInfo(hostInfos[i]);
+        const Cluster *const pClusterToDelete(delInfo.pCluster);
 
         if (NULL == pClusterToDelete)
             continue;
 
-        const unsigned int nCaloHits(pClusterToDelete->GetNCaloHits());
-
-        if (nCaloHits > m_minHitsInCluster)
+        const unsigned int nCaloHits(delInfo.nCaloHits);
+        if ((nCaloHits > m_minHitsInCluster) || (0u == delInfo.inInputList))
             continue;
 
-        if (pInputClusterList->end() == std::find(pInputClusterList->begin(), pInputClusterList->end(), pClusterToDelete))
-            continue;
-
-        CaloHitList caloHitList;
+        caloHitList.clear();
         pClusterToDelete->GetOrderedCaloHitList().FillCaloHitList(caloHitList);
 
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Delete(*this, pClusterToDelete));
-        *iterI = NULL;
+        delInfo.pCluster = NULL;
 
-        // Redistribute hits that used to be in cluster I amongst other clusters
         for (CaloHitList::const_iterator hitIter = caloHitList.begin(), hitIterEnd = caloHitList.end(); hitIter != hitIterEnd; ++hitIter)
         {
-            const CaloHit *const pCaloHit = *hitIter;
+            const CaloHit *const pCaloHit(*hitIter);
+            const CartesianVector &hitPos(pCaloHit->GetPositionVector());
 
             const Cluster *pBestHostCluster(NULL);
-            float bestHostClusterEnergy(0.);
+            float bestHostClusterEnergy(0.f);
             float minDistance(m_maxRecombinationDistance);
 
-            // Find the most appropriate cluster for this newly-available hit
-            for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+            for (size_t j = 0; j < nClusters; ++j)
             {
-                const Cluster *const pNewHostCluster = *iterJ;
+                HostClusterInfo &hInfo(hostInfos[j]);
+                const Cluster *const pNewHostCluster(hInfo.pCluster);
 
-                if (NULL == pNewHostCluster)
+                if ((NULL == pNewHostCluster) || (hInfo.nCaloHits < nCaloHits))
                     continue;
 
-                if (pNewHostCluster->GetNCaloHits() < nCaloHits)
+                hInfo.EnsureCentroids();
+
+                const float maxCentreDist(minDistance + hInfo.radius + 1e-2f);
+                if (hitPos.GetDistanceSquared(hInfo.centre) > (maxCentreDist * maxCentreDist))
                     continue;
 
-                // Bounding-sphere pre-selection: the closest hit-to-layer-centroid distance is at least this, so
-                // if it already exceeds the recombination cut the cluster cannot host the hit and is skipped.
-                const std::pair<CartesianVector, float> &hostSphere(boundingSpheres.at(pNewHostCluster));
-
-                if ((std::sqrt(pCaloHit->GetPositionVector().GetDistanceSquared(hostSphere.first)) - hostSphere.second) > m_maxRecombinationDistance)
+                const float distance(EvaluateDistanceToHost(hInfo, pCaloHit, m_minCosOpeningAngle, minDistance));
+                if (distance > minDistance)
                     continue;
 
-                const float distance(this->GetDistanceToHit(pNewHostCluster, pCaloHit));
                 const float hostClusterEnergy(pNewHostCluster->GetHadronicEnergy());
 
-                // In event of equidistant host candidates, choose highest energy cluster
                 if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))
                 {
                     minDistance = distance;
@@ -150,37 +237,53 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
         }
     }
 
+    // Compact remaining live host clusters for SECOND PART
+    std::vector<HostClusterInfo> liveHosts;
+    liveHosts.reserve(nClusters);
+    for (size_t k = 0; k < nClusters; ++k)
+    {
+        if (NULL != hostInfos[k].pCluster)
+        {
+            hostInfos[k].EnsureCentroids();
+            liveHosts.push_back(hostInfos[k]);
+        }
+    }
+
+    if (liveHosts.empty())
+        return STATUS_CODE_SUCCESS;
 
     // SECOND PART - loop over the remaining available isolated hits, and associate them with other clusters
     const CaloHitList *pCaloHitList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pCaloHitList));
 
-    for (CaloHitList::const_iterator hitIterI = pCaloHitList->begin(); hitIterI != pCaloHitList->end(); ++hitIterI)
+    const size_t nLiveHosts(liveHosts.size());
+
+    for (CaloHitList::const_iterator hitIterI = pCaloHitList->begin(), hitIterIEnd = pCaloHitList->end(); hitIterI != hitIterIEnd; ++hitIterI)
     {
-        const CaloHit *const pCaloHit = *hitIterI;
+        const CaloHit *const pCaloHit(*hitIterI);
 
         if (!pCaloHit->IsIsolated() || !PandoraContentApi::IsAvailable(*this, pCaloHit))
             continue;
 
+        const CartesianVector &hitPos(pCaloHit->GetPositionVector());
+
         const Cluster *pBestHostCluster(NULL);
-        float bestHostClusterEnergy(0.);
+        float bestHostClusterEnergy(0.f);
         float minDistance(m_maxRecombinationDistance);
 
-        // Find most appropriate cluster for this isolated hit
-        for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+        for (size_t j = 0; j < nLiveHosts; ++j)
         {
-            const Cluster *const pCluster = *iterJ;
+            const HostClusterInfo &hInfo(liveHosts[j]);
+            const Cluster *const pCluster(hInfo.pCluster);
 
-            if (NULL == pCluster)
+            const float maxCentreDist(minDistance + hInfo.radius + 1e-2f);
+            if (hitPos.GetDistanceSquared(hInfo.centre) > (maxCentreDist * maxCentreDist))
                 continue;
 
-            // Bounding-sphere pre-selection (see FIRST PART): skip clusters too far to host this isolated hit.
-            const std::pair<CartesianVector, float> &hostSphere(boundingSpheres.at(pCluster));
-
-            if ((std::sqrt(pCaloHit->GetPositionVector().GetDistanceSquared(hostSphere.first)) - hostSphere.second) > m_maxRecombinationDistance)
+            const float distance(EvaluateDistanceToHost(hInfo, pCaloHit, m_minCosOpeningAngle, minDistance));
+            if (distance > minDistance)
                 continue;
 
-            const float distance(this->GetDistanceToHit(pCluster, pCaloHit));
             const float hostClusterEnergy(pCluster->GetHadronicEnergy());
 
             if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))

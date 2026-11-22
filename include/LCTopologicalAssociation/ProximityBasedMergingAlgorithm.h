@@ -29,17 +29,12 @@ private:
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
     /**
-     *  @brief  Get generic distance between hits in parent cluster candidate and those in nearby (typically overlapping) daughter
-     *          cluster candidate. For each layer in parent cluster evaluate distance to hits in adjacent layers in daughter cluster.
-     * 
-     *  @param  pParentCluster address of the parent candidate cluster
-     *  @param  pDaughterCluster address of the daughter candidate cluster
-     *  @param  startLayer first layer to examine
-     *  @param  endLayer last layer to examine
-     *  @param  distance to receive the generic distance
+     *  @brief  Get generic distance between hits in parent cluster candidate and hoisted layer hit lists of daughter cluster
      */
-    pandora::StatusCode GetGenericDistanceBetweenClusters(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster,
-        const unsigned int startLayer, const unsigned int endLayer, float &distance) const;
+    pandora::StatusCode GetGenericDistanceBetweenClusters(const pandora::Cluster *const pParentCluster,
+        const pandora::CartesianVector &headCentre, const float headRadius,
+        const unsigned int minExamLayer, const unsigned int maxExamLayer, const pandora::CaloHitList *const *const daughterLayerLists,
+        const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const;
 
     /**
      *  @brief  Whether a daughter candidate cluster is consistent with being a fragment of a parent candidate cluster

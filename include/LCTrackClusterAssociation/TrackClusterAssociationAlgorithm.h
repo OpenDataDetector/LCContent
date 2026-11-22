@@ -10,7 +10,7 @@
 
 #include "Pandora/Algorithm.h"
 
-#include <unordered_map>
+#include <cstdint>
 
 namespace lc_content
 {
@@ -34,10 +34,8 @@ public:
 private:
     pandora::StatusCode Run();
 
-    typedef KDTreeLinkerAlgo<const pandora::CaloHit*, 4> HitKDTree;
-    typedef KDTreeNodeInfoT<const pandora::CaloHit*, 4> HitKDNode;
-    typedef std::unordered_multimap<std::pair<const pandora::Track*, unsigned int>, const pandora::CaloHit*> TracksToHitsInPseudoLayerMap;
-    typedef std::unordered_map<const pandora::CaloHit*, const pandora::Cluster*> HitsToClustersMap;
+    typedef KDTreeLinkerAlgo<uint32_t, 3> LayerClusterKDTree3D;
+    typedef KDTreeNodeInfoT<uint32_t, 3> LayerClusterKDNode3D;
 
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 

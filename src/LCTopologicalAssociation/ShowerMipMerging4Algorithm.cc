@@ -13,6 +13,12 @@
 
 #include "LCTopologicalAssociation/ShowerMipMerging4Algorithm.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <vector>
+
 using namespace pandora;
 
 namespace lc_content
@@ -38,51 +44,73 @@ StatusCode ShowerMipMerging4Algorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+        return STATUS_CODE_SUCCESS;
+
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Loop over possible mip-stub daughter clusters
-    for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
+    const size_t nClusters(clusterVector.size());
+    std::vector<std::pair<CartesianVector, float> > spheres;
+    spheres.reserve(nClusters);
+    std::vector<unsigned int> innerLayers(nClusters, 0u);
+    std::vector<unsigned int> outerLayers(nClusters, 0u);
+    std::vector<unsigned int> nHitsVec(nClusters, 0u);
+
+    for (size_t k = 0; k < nClusters; ++k)
     {
-        const Cluster *const pDaughterCluster = *iterI;
+        const Cluster *const pClu(clusterVector[k]);
+        float radius(0.f);
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
+        spheres.push_back(std::make_pair(centre, radius));
+        nHitsVec[k] = pClu->GetNCaloHits();
+        if (nHitsVec[k] > 0u)
+        {
+            innerLayers[k] = pClu->GetInnerPseudoLayer();
+            outerLayers[k] = pClu->GetOuterPseudoLayer();
+        }
+    }
 
-        // Check to see if cluster has already been changed
-        if (NULL == pDaughterCluster)
-            continue;
+    for (size_t i = 0; i < nClusters; ++i)
+    {
+        const Cluster *const pDaughterCluster(clusterVector[i]);
 
-        if (pDaughterCluster->GetNCaloHits() < m_minCaloHitsPerDaughterCluster)
+        if ((NULL == pDaughterCluster) || (nHitsVec[i] < m_minCaloHitsPerDaughterCluster))
             continue;
 
         if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pDaughterCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
             continue;
 
-        const Cluster *pBestParentCluster(NULL);
-        float bestParentClusterEnergy(0.);
+        int bestParentIdx(-1);
+        float bestParentClusterEnergy(0.f);
         float minProjectionDistance(m_maxProjectionDistance);
 
-        const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
+        const unsigned int daughterInnerLayer(innerLayers[i]);
+        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
 
-        // Find the closest plausible parent cluster, with the smallest cluster approach distance
-        for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster = *iterJ;
+            const Cluster *const pParentCluster(clusterVector[j]);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pParentCluster) || (pParentCluster == pDaughterCluster))
+            if ((NULL == pParentCluster) || (i == j) || (nHitsVec[j] < m_minCaloHitsPerParentCluster))
                 continue;
 
-            if (pParentCluster->GetNCaloHits() < m_minCaloHitsPerParentCluster)
-                continue;
-
-            // Cut on layer separation between the two clusters
-            const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
-            const unsigned int minDaughterInnerLayer((parentOuterLayer > m_maxLayerDifference) ? parentOuterLayer - m_maxLayerDifference : 0);
+            const unsigned int parentOuterLayer(outerLayers[j]);
+            const unsigned int minDaughterInnerLayer((parentOuterLayer > m_maxLayerDifference) ? (parentOuterLayer - m_maxLayerDifference) : 0u);
 
             if (daughterInnerLayer < minDaughterInnerLayer)
                 continue;
 
-            // Get the smallest distance between a hit in the daughter cluster and the projected initial direction of the parent cluster
+            // Cylinder prune around parent initial projection line
+            const CartesianVector parentInnerCentroid(pParentCluster->GetCentroid(innerLayers[j]));
+            const CartesianVector &projDir(pParentCluster->GetInitialDirection());
+            const float maxCylDist(minProjectionDistance + daughterSphere.second * 1.0001f + 1e-2f);
+            if ((daughterSphere.first - parentInnerCentroid).GetCrossProduct(projDir).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
+                continue;
+
             const float projectionDistance(this->GetDistanceFromInitialProjection(pParentCluster, pDaughterCluster));
+            if (projectionDistance > minProjectionDistance)
+                continue;
 
             const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
 
@@ -90,15 +118,16 @@ StatusCode ShowerMipMerging4Algorithm::Run()
                 ((projectionDistance == minProjectionDistance) && (parentClusterEnergy > bestParentClusterEnergy)))
             {
                 minProjectionDistance = projectionDistance;
-                pBestParentCluster = pParentCluster;
+                bestParentIdx = static_cast<int>(j);
                 bestParentClusterEnergy = parentClusterEnergy;
             }
         }
 
-        if (pBestParentCluster == NULL)
+        if (bestParentIdx < 0)
             continue;
 
-        // Check closest approach within a layer between best parent cluster and the daughter cluster
+        const Cluster *const pBestParentCluster(clusterVector[bestParentIdx]);
+
         float centroidDistance(std::numeric_limits<float>::max());
         if (STATUS_CODE_SUCCESS != ClusterHelper::GetDistanceToClosestCentroid(pBestParentCluster, pDaughterCluster, centroidDistance))
             continue;
@@ -106,7 +135,14 @@ StatusCode ShowerMipMerging4Algorithm::Run()
         if (centroidDistance < m_maxCentroidDistance)
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterI = NULL;
+            clusterVector[i] = NULL;
+
+            float updatedRadius(0.f);
+            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
+            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            nHitsVec[bestParentIdx] = pBestParentCluster->GetNCaloHits();
+            innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
+            outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();
         }
     }
 
@@ -132,18 +168,18 @@ float ShowerMipMerging4Algorithm::GetDistanceFromInitialProjection(const Cluster
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
             const CartesianVector separation((*hitIter)->GetPositionVector() - innerCentroidI);
-            const CartesianVector directionCrossSeparation(projectedDirection.GetCrossProduct(separation));
-
-            const float perpendicularDistance(directionCrossSeparation.GetMagnitude());
             const float parallelDistance(std::fabs(projectedDirection.GetDotProduct(separation)));
+            if (0.f == parallelDistance)
+                continue;
 
-            if ((0 == parallelDistance) || ((perpendicularDistance / parallelDistance) > m_maxProjectionDistanceRatio))
+            const CartesianVector directionCrossSeparation(projectedDirection.GetCrossProduct(separation));
+            const float perpendicularDistance(directionCrossSeparation.GetMagnitude());
+
+            if ((perpendicularDistance / parallelDistance) > m_maxProjectionDistanceRatio)
                 continue;
 
             if (perpendicularDistance < minDistance)
-            {
                 minDistance = perpendicularDistance;
-            }
         }
     }
 

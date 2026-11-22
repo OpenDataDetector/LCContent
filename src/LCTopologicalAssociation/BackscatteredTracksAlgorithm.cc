@@ -13,9 +13,11 @@
 
 #include "LCTopologicalAssociation/BackscatteredTracksAlgorithm.h"
 
+#include <algorithm>
 #include <cmath>
-#include <unordered_map>
+#include <limits>
 #include <utility>
+#include <vector>
 
 using namespace pandora;
 
@@ -43,33 +45,40 @@ StatusCode BackscatteredTracksAlgorithm::Run()
 
     // Apply preselection and order clusters by inner layer
     ClusterVector clusterVector;
+    clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         if (ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms))
             clusterVector.push_back(*iter);
     }
 
+    const size_t nClusters(clusterVector.size());
+    if (nClusters < 2u)
+        return STATUS_CODE_SUCCESS;
+
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. A pair can only pass the
-    // centroid-distance cut (m_maxCentroidDistance) if its bounding spheres are no further apart than that
-    // distance, so distant pairs are skipped without the expensive GetDistanceToClosestCentroid / fit-projection
-    // computation. The result is identical; when a merge grows a cluster, its sphere is recomputed to stay exact.
-    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
-    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    std::vector<std::pair<CartesianVector, float> > spheres;
+    spheres.reserve(nClusters);
+    std::vector<unsigned int> innerLayers(nClusters, 0u);
+    std::vector<unsigned int> outerLayers(nClusters, 0u);
+    std::vector<uint8_t> canMerge(nClusters, 1u);
+
+    for (size_t k = 0; k < nClusters; ++k)
     {
+        const Cluster *const pClu(clusterVector[k]);
         float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
-        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
+        spheres.push_back(std::make_pair(centre, radius));
+        innerLayers[k] = pClu->GetInnerPseudoLayer();
+        outerLayers[k] = pClu->GetOuterPseudoLayer();
     }
 
-    // Loop over candidate daughter/parent cluster combinations
-    for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
+    for (size_t i = 0; i < nClusters; ++i)
     {
-        const Cluster *const pDaughterCluster = *iterI;
+        const Cluster *const pDaughterCluster(clusterVector[i]);
 
-        // Check to see if cluster has already been changed
-        if (NULL == pDaughterCluster)
+        if ((NULL == pDaughterCluster) || !canMerge[i])
             continue;
 
         if (pDaughterCluster->GetNCaloHits() < m_minCaloHitsPerCluster)
@@ -78,47 +87,47 @@ StatusCode BackscatteredTracksAlgorithm::Run()
         if (!pDaughterCluster->GetFitToAllHitsResult().IsFitSuccessful() || (pDaughterCluster->GetFitToAllHitsResult().GetRms() > m_fitToAllHitsRmsCut))
             continue;
 
-        if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pDaughterCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
-            continue;
-
-        // Fit all but the n outermost layers of the daughter cluster candidate
-        const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-        const unsigned int daughterOuterLayer(pDaughterCluster->GetOuterPseudoLayer());
-        const unsigned int daughterOuterFitLayer((daughterOuterLayer > m_nOuterFitExclusionLayers) ? daughterOuterLayer - m_nOuterFitExclusionLayers : 0);
+        const unsigned int daughterInnerLayer(innerLayers[i]);
+        const unsigned int daughterOuterLayer(outerLayers[i]);
+        const unsigned int daughterOuterFitLayer((daughterOuterLayer > m_nOuterFitExclusionLayers) ? daughterOuterLayer - m_nOuterFitExclusionLayers : 0u);
 
         ClusterFitResult daughterClusterFitResult;
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitLayers(pDaughterCluster, daughterInnerLayer, daughterOuterFitLayer, daughterClusterFitResult))
             continue;
 
-        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
+        const CartesianVector &fitIntercept(daughterClusterFitResult.GetIntercept());
+        const CartesianVector &fitDirection(daughterClusterFitResult.GetDirection());
+        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
 
-        const Cluster *pBestParentCluster(NULL);
-        float bestParentClusterEnergy(0.);
+        int bestParentIdx(-1);
+        float bestParentClusterEnergy(0.f);
         float minFitDistanceToClosestHit(m_maxFitDistanceToClosestHit);
 
-        // Find the most plausible parent cluster, with the smallest distance to the projection of the daughter cluster fit
-        for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+        const unsigned int fitProjectionInnerLayer((daughterOuterLayer > m_nFitProjectionLayers) ? daughterOuterLayer - m_nFitProjectionLayers : 0u);
+        const unsigned int fitProjectionOuterLayer(daughterOuterLayer + m_nFitProjectionLayers);
+
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster = *iterJ;
+            const Cluster *const pParentCluster(clusterVector[j]);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pParentCluster) || (pParentCluster == pDaughterCluster))
+            if ((NULL == pParentCluster) || (i == j) || !canMerge[j])
                 continue;
 
-            if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
+            if ((outerLayers[j] <= daughterOuterLayer) || (innerLayers[j] >= daughterOuterLayer))
                 continue;
 
-            if ((pParentCluster->GetOuterPseudoLayer() <= daughterOuterLayer) || (pParentCluster->GetInnerPseudoLayer() >= daughterOuterLayer))
+            const std::pair<CartesianVector, float> &parentSphere(spheres[j]);
+
+            // Cylinder prune around daughter fit line
+            const float maxCylDist(minFitDistanceToClosestHit + parentSphere.second * 1.0001f + 1e-2f);
+            if ((parentSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
                 continue;
 
-            // Bounding-sphere pre-selection: the closest same-layer centroid distance is at least this separation,
-            // so if it already exceeds the cut the pair cannot pass and is skipped before the expensive computation.
-            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
-
-            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > m_maxCentroidDistance)
+            // Squared bounding-sphere prune for centroid distance
+            const float maxCentDist(m_maxCentroidDistance + daughterSphere.second + parentSphere.second + 1e-2f);
+            if (daughterSphere.first.GetDistanceSquared(parentSphere.first) > (maxCentDist * maxCentDist))
                 continue;
 
-            // Cut on the closest approach within a layer between parent cluster candidate and the daughter cluster
             float centroidDistance(std::numeric_limits<float>::max());
             if (STATUS_CODE_SUCCESS != ClusterHelper::GetDistanceToClosestCentroid(pParentCluster, pDaughterCluster, centroidDistance))
                 continue;
@@ -126,11 +135,8 @@ StatusCode BackscatteredTracksAlgorithm::Run()
             if (centroidDistance > m_maxCentroidDistance)
                 continue;
 
-            // Calculate the smallest distance between the projected daughter cluster fit and the parent cluster candidate
-            const unsigned int fitProjectionInnerLayer((daughterOuterLayer > m_nFitProjectionLayers) ? daughterOuterLayer - m_nFitProjectionLayers : 0);
-            const unsigned int fitProjectionOuterLayer(daughterOuterLayer + m_nFitProjectionLayers);
-
-            const float fitDistanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(daughterClusterFitResult, pParentCluster, fitProjectionInnerLayer, fitProjectionOuterLayer));
+            const float fitDistanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(daughterClusterFitResult, pParentCluster,
+                fitProjectionInnerLayer, fitProjectionOuterLayer));
 
             const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
 
@@ -138,23 +144,23 @@ StatusCode BackscatteredTracksAlgorithm::Run()
                 ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && (parentClusterEnergy > bestParentClusterEnergy)))
             {
                 minFitDistanceToClosestHit = fitDistanceToClosestHit;
-                pBestParentCluster = pParentCluster;
+                bestParentIdx = static_cast<int>(j);
                 bestParentClusterEnergy = parentClusterEnergy;
             }
         }
 
-        // If parent cluster found, merge the clusters
-        if (pBestParentCluster != NULL)
+        if (bestParentIdx >= 0)
         {
+            const Cluster *const pBestParentCluster(clusterVector[bestParentIdx]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterI = NULL;
+            clusterVector[i] = NULL;
 
-            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
             float updatedRadius(0.f);
             const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            boundingSpheres.erase(pBestParentCluster);
-            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
-            boundingSpheres.erase(pDaughterCluster);
+            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
+            outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();
+            canMerge[bestParentIdx] = ClusterHelper::CanMergeCluster(this->GetPandora(), pBestParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms) ? 1u : 0u;
         }
     }
 

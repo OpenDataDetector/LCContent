@@ -81,7 +81,10 @@ StatusCode LoopingTracksAlgorithm::Run()
         const ClusterFitResult &parentClusterFitResult((*iterI)->GetClusterFitResult());
 
         const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
+        const CartesianVector parentOuterCentroid(pParentCluster->GetCentroid(parentOuterLayer));
         const bool isParentFineGranularity(PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pParentCluster->GetOuterLayerHitType()) <= FINE);
+        const float maxCentSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
+        const float maxCentSlackSq(maxCentSlack * maxCentSlack);
 
         ClusterFitRelation *pBestClusterFitRelation(NULL);
         float minFitResultsApproach(std::numeric_limits<float>::max());
@@ -105,7 +108,10 @@ StatusCode LoopingTracksAlgorithm::Run()
             if (outerLayerDifference > m_maxOuterLayerDifference)
                 continue;
 
-            const CartesianVector centroidDifference(pParentCluster->GetCentroid(parentOuterLayer) - pDaughterCluster->GetCentroid(daughterOuterLayer));
+            const CartesianVector centroidDifference(parentOuterCentroid - pDaughterCluster->GetCentroid(daughterOuterLayer));
+
+            if (centroidDifference.GetMagnitudeSquared() > maxCentSlackSq)
+                continue;
 
             if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
                 continue;
@@ -195,7 +201,8 @@ StatusCode LoopingTracksAlgorithm::Run()
 
 float LoopingTracksAlgorithm::GetClosestDistanceBetweenOuterLayerHits(const Cluster *const pClusterI, const Cluster *const pClusterJ) const
 {
-    float closestDistance(std::numeric_limits<float>::max());
+    float closestDistanceSquared(std::numeric_limits<float>::max());
+    bool found(false);
 
     const unsigned int outerLayerI(pClusterI->GetOuterPseudoLayer());
     const unsigned int outerLayerJ(pClusterJ->GetOuterPseudoLayer());
@@ -208,20 +215,21 @@ float LoopingTracksAlgorithm::GetClosestDistanceBetweenOuterLayerHits(const Clus
 
     for (CaloHitList::const_iterator iterI = pCaloHitListI->begin(), iterIEnd = pCaloHitListI->end(); iterI != iterIEnd; ++iterI)
     {
-        const CaloHit *const pCaloHitI = *iterI;
+        const CartesianVector &posI((*iterI)->GetPositionVector());
 
         for (CaloHitList::const_iterator iterJ = pCaloHitListJ->begin(), iterJEnd = pCaloHitListJ->end(); iterJ != iterJEnd; ++iterJ)
         {
-            const CaloHit *const pCaloHitJ = *iterJ;
+            const float distanceSquared((posI - (*iterJ)->GetPositionVector()).GetMagnitudeSquared());
 
-            const float distance((pCaloHitI->GetPositionVector() - pCaloHitJ->GetPositionVector()).GetMagnitude());
-
-            if (distance < closestDistance)
-                closestDistance = distance;
+            if (distanceSquared < closestDistanceSquared)
+            {
+                closestDistanceSquared = distanceSquared;
+                found = true;
+            }
         }
     }
 
-    return closestDistance;
+    return (found ? std::sqrt(closestDistanceSquared) : std::numeric_limits<float>::max());
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------

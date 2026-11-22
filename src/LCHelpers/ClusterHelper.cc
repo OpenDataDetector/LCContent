@@ -155,23 +155,45 @@ StatusCode ClusterHelper::GetDistanceToClosestCentroid(const Cluster *const pClu
     if ((pClusterI->GetOuterPseudoLayer() < pClusterJ->GetInnerPseudoLayer()) || (pClusterJ->GetOuterPseudoLayer() < pClusterI->GetInnerPseudoLayer()))
         return STATUS_CODE_NOT_FOUND;
 
-    bool distanceFound(false);
-    float minDistanceSquared(std::numeric_limits<float>::max());
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
 
+    std::vector<CartesianVector> centroidsI;
+    centroidsI.reserve(orderedCaloHitListI.size());
+    std::vector<CartesianVector> centroidsJCommon;
+    centroidsJCommon.reserve(std::min(orderedCaloHitListI.size(), orderedCaloHitListJ.size()));
+
+    OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin();
+    const OrderedCaloHitList::const_iterator iterJEnd = orderedCaloHitListJ.end();
+
     for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
     {
-        const CartesianVector centroidI(pClusterI->GetCentroid(iterI->first));
+        const unsigned int layerI(iterI->first);
+        centroidsI.push_back(pClusterI->GetCentroid(layerI));
 
-        for (OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin(), iterJEnd = orderedCaloHitListJ.end(); iterJ != iterJEnd; ++iterJ)
+        while ((iterJ != iterJEnd) && (iterJ->first < layerI))
+            ++iterJ;
+
+        if ((iterJ != iterJEnd) && (iterJ->first == layerI))
         {
-            if (orderedCaloHitListI.end() == orderedCaloHitListI.find(iterJ->first))
-                continue;
+            centroidsJCommon.push_back(pClusterJ->GetCentroid(layerI));
+            ++iterJ;
+        }
+    }
 
-            const CartesianVector centroidJ(pClusterJ->GetCentroid(iterJ->first));
+    if (centroidsJCommon.empty())
+        return STATUS_CODE_NOT_FOUND;
 
-            const float distanceSquared(centroidI.GetDistanceSquared(centroidJ));
+    bool distanceFound(false);
+    float minDistanceSquared(std::numeric_limits<float>::max());
+
+    for (size_t i = 0, iEnd = centroidsI.size(); i < iEnd; ++i)
+    {
+        const CartesianVector &centroidI(centroidsI[i]);
+
+        for (size_t j = 0, jEnd = centroidsJCommon.size(); j < jEnd; ++j)
+        {
+            const float distanceSquared(centroidI.GetDistanceSquared(centroidsJCommon[j]));
 
             if (distanceSquared < minDistanceSquared)
             {

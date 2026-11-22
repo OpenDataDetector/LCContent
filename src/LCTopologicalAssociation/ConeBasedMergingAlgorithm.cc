@@ -70,6 +70,11 @@ StatusCode ConeBasedMergingAlgorithm::Run()
         float highestConeFraction(m_minConeFraction);
 
         const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
+        const CartesianVector daughterInnerLayerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
+        const float maxInnerSepSlack(m_maxInnerLayerSeparation * 1.0001f + 1e-2f);
+        const float maxInnerSepSlackSq(maxInnerSepSlack * maxInnerSepSlack);
+        const float maxNoTrackSlack(m_maxInnerLayerSeparationNoTrack * 1.0001f + 1e-2f);
+        const float maxNoTrackSlackSq(maxNoTrackSlack * maxNoTrackSlack);
 
         for (const Cluster *const pParentCluster : parentVector)
         {
@@ -85,14 +90,21 @@ StatusCode ConeBasedMergingAlgorithm::Run()
 
             // Cut on inner layer separation
             const CartesianVector parentInnerLayerCentroid(pParentCluster->GetCentroid(pParentCluster->GetInnerPseudoLayer()));
-            const CartesianVector daughterInnerLayerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
+            const CartesianVector innerDiff(parentInnerLayerCentroid - daughterInnerLayerCentroid);
+            const float innerSepSq(innerDiff.GetMagnitudeSquared());
 
-            const float innerLayerSeparation((parentInnerLayerCentroid - daughterInnerLayerCentroid).GetMagnitude());
+            if (innerSepSq > maxInnerSepSlackSq)
+                continue;
 
+            const bool noTracks(pParentCluster->GetAssociatedTrackList().empty());
+            if (noTracks && (innerSepSq > maxNoTrackSlackSq))
+                continue;
+
+            const float innerLayerSeparation(std::sqrt(innerSepSq));
             if (innerLayerSeparation > m_maxInnerLayerSeparation)
                 continue;
 
-            if (pParentCluster->GetAssociatedTrackList().empty() && (innerLayerSeparation > m_maxInnerLayerSeparationNoTrack))
+            if (noTracks && (innerLayerSeparation > m_maxInnerLayerSeparationNoTrack))
                 continue;
 
             // The best parent cluster is that for which a cone (around its mip fit) encloses the most daughter cluster hits

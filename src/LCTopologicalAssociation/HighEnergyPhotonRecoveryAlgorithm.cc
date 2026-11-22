@@ -61,11 +61,17 @@ StatusCode HighEnergyPhotonRecoveryAlgorithm::Run()
     if (parentCandidateMultiMap.empty())
         return STATUS_CODE_SUCCESS;
 
+    std::unordered_map<const Cluster *, std::pair<StatusCode, ClusterFitResult> > parentEndFitCache;
+
     ClusterClusterMap daughterBestParentMap;
     for (ClusterVector::const_iterator iterI = daughterVector.begin(), iterIEnd = daughterVector.end(); iterI != iterIEnd; ++iterI)
     {
         // Daughter = HCal Fragments
         const Cluster *const pDaughterCluster = *iterI;
+        const auto parentCandidateRange(parentCandidateMultiMap.equal_range(pDaughterCluster));
+        if (parentCandidateRange.first == parentCandidateRange.second)
+            continue;
+
         const ClusterFitResult &daughterClusterFitResult(pDaughterCluster->GetFitToAllHitsResult());
         ClusterFitResult daughterFirstLayerFitResult;
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitStart(pDaughterCluster, m_numberContactLayers, daughterFirstLayerFitResult))
@@ -76,18 +82,23 @@ StatusCode HighEnergyPhotonRecoveryAlgorithm::Run()
         float maxFractionInCone(0.f);
         const Cluster *pBestParentCluster(NULL);
 
-        const auto parentCandidateRange(parentCandidateMultiMap.equal_range(pDaughterCluster));
-
-        ClusterList parentCandidates;
+        ClusterVector parentCandidates;
         for (auto iterJ = parentCandidateRange.first; iterJ != parentCandidateRange.second; ++iterJ) parentCandidates.push_back(iterJ->second);
-        parentCandidates.sort(SortingHelper::SortClustersByNHits);
+        std::sort(parentCandidates.begin(), parentCandidates.end(), SortingHelper::SortClustersByNHits);
 
         for (const Cluster *const pParentCluster : parentCandidates)
         {
             const ClusterFitResult &parentClusterFitResult(pParentCluster->GetFitToAllHitsResult());
-            ClusterFitResult parentLastLayerFitResult;
-            if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitEnd(pParentCluster, m_numberContactLayers, parentLastLayerFitResult))
+            auto fitIter = parentEndFitCache.find(pParentCluster);
+            if (parentEndFitCache.end() == fitIter)
+            {
+                ClusterFitResult tmpFit;
+                const StatusCode fsc(ClusterFitHelper::FitEnd(pParentCluster, m_numberContactLayers, tmpFit));
+                fitIter = parentEndFitCache.emplace(pParentCluster, std::make_pair(fsc, tmpFit)).first;
+            }
+            if (STATUS_CODE_SUCCESS != fitIter->second.first)
                 continue;
+            const ClusterFitResult &parentLastLayerFitResult(fitIter->second.second);
             if (!parentClusterFitResult.IsFitSuccessful() || !parentLastLayerFitResult.IsFitSuccessful())
                 continue;
 

@@ -13,6 +13,11 @@
 
 #include "LCTopologicalAssociation/ShowerMipMerging2Algorithm.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
 using namespace pandora;
 
 namespace lc_content
@@ -40,73 +45,93 @@ StatusCode ShowerMipMerging2Algorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
-    // Apply preselection and order clusters by inner layer
     ClusterVector clusterVector;
+    clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         if (ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms))
             clusterVector.push_back(*iter);
     }
 
+    const size_t nClusters(clusterVector.size());
+    if (nClusters < 2u)
+        return STATUS_CODE_SUCCESS;
+
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Loop over all candidate parent clusters
-    for (ClusterVector::const_iterator iterI = clusterVector.begin(); iterI != clusterVector.end(); ++iterI)
+    std::vector<unsigned int> innerLayers(nClusters, 0u);
+    std::vector<unsigned int> outerLayers(nClusters, 0u);
+    for (size_t k = 0; k < nClusters; ++k)
     {
-        const Cluster *const pParentCluster = *iterI;
+        innerLayers[k] = clusterVector[k]->GetInnerPseudoLayer();
+        outerLayers[k] = clusterVector[k]->GetOuterPseudoLayer();
+    }
 
-        // Check to see if cluster has already been changed
-        if (NULL == pParentCluster)
-            continue;
+    const float maxCentSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
+    const float maxCentSlackSq(maxCentSlack * maxCentSlack);
+    const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
 
-        if ((pParentCluster->GetNCaloHits() < m_minHitsInCluster) || (pParentCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInCluster))
+    size_t i(0u);
+    while (i < nClusters)
+    {
+        const Cluster *const pParentCluster(clusterVector[i]);
+
+        if ((NULL == pParentCluster) ||
+            (pParentCluster->GetNCaloHits() < m_minHitsInCluster) ||
+            (pParentCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInCluster))
+        {
+            ++i;
             continue;
+        }
 
         ClusterFitResult parentClusterFitResult;
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitEnd(pParentCluster, m_nPointsToFit, parentClusterFitResult))
+        {
+            ++i;
             continue;
+        }
 
         if (!parentClusterFitResult.IsFitSuccessful() || (parentClusterFitResult.GetChi2() > m_fitToAllHitsChi2Cut))
+        {
+            ++i;
             continue;
+        }
 
-        const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
+        const unsigned int parentOuterLayer(outerLayers[i]);
         const CartesianVector parentOuterCentroid(pParentCluster->GetCentroid(parentOuterLayer));
+        const CartesianVector &fitDir(parentClusterFitResult.GetDirection());
 
         float minPerpendicularDistance(std::numeric_limits<float>::max());
-        ClusterVector::iterator bestDaughterClusterIter(clusterVector.end());
+        int bestDaughterIdx(-1);
         float bestDaughterClusterEnergy(std::numeric_limits<float>::max());
 
-        // Compare this successfully fitted cluster with all others
-        for (ClusterVector::iterator iterJ = clusterVector.begin(); iterJ != clusterVector.end(); ++iterJ)
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pDaughterCluster = *iterJ;
+            const Cluster *const pDaughterCluster(clusterVector[j]);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pDaughterCluster) || (pParentCluster == pDaughterCluster))
+            if ((NULL == pDaughterCluster) || (i == j))
                 continue;
 
-            // Cut on layer separation between the two clusters
-            const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-
+            const unsigned int daughterInnerLayer(innerLayers[j]);
             if ((daughterInnerLayer <= parentOuterLayer) || ((daughterInnerLayer - parentOuterLayer) > m_maxLayerDifference))
                 continue;
 
-            // Also cut on physical separation between the two clusters
             const CartesianVector daughterInnerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
             const CartesianVector centroidDifference(parentOuterCentroid - daughterInnerCentroid);
+
+            if (centroidDifference.GetMagnitudeSquared() > maxCentSlackSq)
+                continue;
 
             if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
                 continue;
 
-            // Require clusters to point at one another
-            if (centroidDifference.GetUnitVector().GetDotProduct(parentClusterFitResult.GetDirection()) > m_maxFitDirectionDotProduct)
+            if (centroidDifference.GetUnitVector().GetDotProduct(fitDir) > m_maxFitDirectionDotProduct)
                 continue;
 
-            // Cut on perpendicular distance between fit direction and centroid difference vector.
-            const CartesianVector parentCrossProduct(parentClusterFitResult.GetDirection().GetCrossProduct(centroidDifference));
+            const CartesianVector parentCrossProduct(fitDir.GetCrossProduct(centroidDifference));
             const float perpendicularDistance(parentCrossProduct.GetMagnitude());
 
-            const float perpendicularDistanceCut((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) <= FINE) ?
+            const float perpendicularDistanceCut((pGeometry->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) <= FINE) ?
                 m_perpendicularDistanceCutFine : m_perpendicularDistanceCutCoarse);
 
             if (perpendicularDistance > perpendicularDistanceCut)
@@ -117,18 +142,22 @@ StatusCode ShowerMipMerging2Algorithm::Run()
             if ((perpendicularDistance < minPerpendicularDistance) ||
                 ((perpendicularDistance == minPerpendicularDistance) && (daughterClusterEnergy < bestDaughterClusterEnergy)))
             {
-                bestDaughterClusterIter = iterJ;
+                bestDaughterIdx = static_cast<int>(j);
                 minPerpendicularDistance = perpendicularDistance;
                 bestDaughterClusterEnergy = daughterClusterEnergy;
             }
         }
 
-        if (bestDaughterClusterIter != clusterVector.end())
+        if (bestDaughterIdx >= 0)
         {
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, *bestDaughterClusterIter));
-            *bestDaughterClusterIter = NULL;
-            --iterI;
+            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, clusterVector[bestDaughterIdx]));
+            clusterVector[bestDaughterIdx] = NULL;
+            innerLayers[i] = pParentCluster->GetInnerPseudoLayer();
+            outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
+            continue;
         }
+
+        ++i;
     }
 
     return STATUS_CODE_SUCCESS;

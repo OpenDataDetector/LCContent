@@ -13,9 +13,11 @@
 
 #include "LCTopologicalAssociation/ShowerMipMerging3Algorithm.h"
 
+#include <algorithm>
 #include <cmath>
-#include <unordered_map>
+#include <limits>
 #include <utility>
+#include <vector>
 
 using namespace pandora;
 
@@ -43,31 +45,38 @@ StatusCode ShowerMipMerging3Algorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+        return STATUS_CODE_SUCCESS;
+
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. A pair can only pass the
-    // cluster-approach cut (m_maxClusterApproach) if its bounding spheres are no further apart than that distance,
-    // so distant pairs are skipped without the expensive GetDistanceToClosestHit / fit-projection computation.
-    // The result is identical; when a merge grows a cluster, its sphere is recomputed to stay exact.
-    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
-    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    const size_t nClusters(clusterVector.size());
+    std::vector<std::pair<CartesianVector, float> > spheres;
+    spheres.reserve(nClusters);
+    std::vector<unsigned int> innerLayers(nClusters, 0u);
+    std::vector<unsigned int> outerLayers(nClusters, 0u);
+    std::vector<unsigned int> nHitsVec(nClusters, 0u);
+
+    for (size_t k = 0; k < nClusters; ++k)
     {
+        const Cluster *const pClu(clusterVector[k]);
         float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
-        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
+        spheres.push_back(std::make_pair(centre, radius));
+        nHitsVec[k] = pClu->GetNCaloHits();
+        if (nHitsVec[k] > 0u)
+        {
+            innerLayers[k] = pClu->GetInnerPseudoLayer();
+            outerLayers[k] = pClu->GetOuterPseudoLayer();
+        }
     }
 
-    // Loop over possible mip-stub daughter clusters
-    for (ClusterVector::iterator iterI = clusterVector.begin(), iterIEnd = clusterVector.end(); iterI != iterIEnd; ++iterI)
+    for (size_t i = 0; i < nClusters; ++i)
     {
-        const Cluster *const pDaughterCluster = *iterI;
+        const Cluster *const pDaughterCluster(clusterVector[i]);
 
-        // Check to see if cluster has already been changed
-        if (NULL == pDaughterCluster)
-            continue;
-
-        if (pDaughterCluster->GetNCaloHits() < m_minCaloHitsInDaughter)
+        if ((NULL == pDaughterCluster) || (nHitsVec[i] < m_minCaloHitsInDaughter))
             continue;
 
         if (pDaughterCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInDaughter)
@@ -80,51 +89,46 @@ StatusCode ShowerMipMerging3Algorithm::Run()
         if (STATUS_CODE_SUCCESS != ClusterFitHelper::FitStart(pDaughterCluster, m_nPointsToFit, daughterClusterFitResult))
             continue;
 
-        // Mip stub cluster must be consistent with a straight line fit
         if (daughterClusterFitResult.GetChi2() > m_maxFitChi2)
             continue;
 
-        const Cluster *pBestParentCluster(NULL);
-        float bestParentClusterEnergy(0.);
+        const CartesianVector &fitIntercept(daughterClusterFitResult.GetIntercept());
+        const CartesianVector &fitDirection(daughterClusterFitResult.GetDirection());
+        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
+        const unsigned int daughterInnerLayer(innerLayers[i]);
+
+        int bestParentIdx(-1);
+        float bestParentClusterEnergy(0.f);
         float minFitDistanceToClosestHit(m_maxFitDistanceToClosestHit);
 
-        const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-
-        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
-
-        // Find the closest plausible parent cluster, with the smallest cluster approach distance
-        for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster = *iterJ;
+            const Cluster *const pParentCluster(clusterVector[j]);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pParentCluster) || (pParentCluster == pDaughterCluster))
+            if ((NULL == pParentCluster) || (i == j) || (nHitsVec[j] < m_minCaloHitsInParent))
                 continue;
 
-            if (pParentCluster->GetNCaloHits() < m_minCaloHitsInParent)
-                continue;
-
-            // We are looking for small mip stub clusters emerging from the parent shower-like cluster
-            const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
-
+            const unsigned int parentOuterLayer(outerLayers[j]);
             if (daughterInnerLayer < parentOuterLayer)
                 continue;
 
-            // Bounding-sphere pre-selection: the closest hit-to-hit distance is at least this separation, so if it
-            // already exceeds the cluster-approach cut the pair cannot pass and is skipped before the expensive computation.
-            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
+            const std::pair<CartesianVector, float> &parentSphere(spheres[j]);
 
-            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > m_maxClusterApproach)
+            // Cylinder prune around daughter fit line (30 mm)
+            const float maxCylDist(minFitDistanceToClosestHit + parentSphere.second * 1.0001f + 1e-2f);
+            if ((parentSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
                 continue;
 
-            // Cluster approach is the smallest distance between a hit in daughter cluster and a hit in parent cluster
-            const float clusterApproach(ClusterHelper::GetDistanceToClosestHit(pDaughterCluster, pParentCluster));
+            // Squared bounding-sphere prune for cluster approach (250 mm)
+            const float maxAppDist(m_maxClusterApproach + daughterSphere.second + parentSphere.second + 1e-2f);
+            if (daughterSphere.first.GetDistanceSquared(parentSphere.first) > (maxAppDist * maxAppDist))
+                continue;
 
+            const float clusterApproach(ClusterHelper::GetDistanceToClosestHit(pDaughterCluster, pParentCluster));
             if (clusterApproach > m_maxClusterApproach)
                 continue;
 
-            // Cut on distance between projected fit result and nearest cluster hit
-            const unsigned int fitProjectionInnerLayer((parentOuterLayer > m_nFitProjectionLayers) ? parentOuterLayer - m_nFitProjectionLayers : 0);
+            const unsigned int fitProjectionInnerLayer((parentOuterLayer > m_nFitProjectionLayers) ? (parentOuterLayer - m_nFitProjectionLayers) : 0u);
             const float fitDistanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(daughterClusterFitResult, pParentCluster, fitProjectionInnerLayer, parentOuterLayer));
 
             const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
@@ -133,23 +137,23 @@ StatusCode ShowerMipMerging3Algorithm::Run()
                 ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && (parentClusterEnergy > bestParentClusterEnergy)))
             {
                 minFitDistanceToClosestHit = fitDistanceToClosestHit;
-                pBestParentCluster = pParentCluster;
+                bestParentIdx = static_cast<int>(j);
                 bestParentClusterEnergy = parentClusterEnergy;
             }
         }
 
-        // If parent cluster found, within threshold approach distance, merge the clusters
-        if (pBestParentCluster != NULL)
+        if (bestParentIdx >= 0)
         {
+            const Cluster *const pBestParentCluster(clusterVector[bestParentIdx]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterI = NULL;
+            clusterVector[i] = NULL;
 
-            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
             float updatedRadius(0.f);
             const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            boundingSpheres.erase(pBestParentCluster);
-            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
-            boundingSpheres.erase(pDaughterCluster);
+            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            nHitsVec[bestParentIdx] = pBestParentCluster->GetNCaloHits();
+            innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
+            outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();
         }
     }
 

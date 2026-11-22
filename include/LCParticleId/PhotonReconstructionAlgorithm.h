@@ -61,6 +61,14 @@ private:
         pandora::Histogram    **m_pBackgroundPDF;       /// The background pdf
     };
 
+    struct PrecomputedTrack
+    {
+        const pandora::Track           *pTrack;
+        pandora::CartesianVector        trackPosition;
+        pandora::CartesianVector        trackDirection;
+        float                           energyAtDca;
+    };
+
     typedef std::map<PDFVar, LikelihoodPDFObject>   PDFVarLikelihoodPDFMap;   /// The pdf variable to pdf object map
     typedef std::map<PDFVar, float>                 PDFVarFloatMap;           /// The pdf variable to float object map
 
@@ -113,7 +121,7 @@ private:
      *  @param  showersPhoton shower peak list of photon candidates from the big cluster
      *  @param  showersCharged shower peak list of non photon candidates from the big cluster
      */
-    pandora::StatusCode GetTrackClusterShowerList(const pandora::Cluster *const pCluster, const pandora::Track *const pMinTrack, const pandora::TrackVector trackVector,
+    pandora::StatusCode GetTrackClusterShowerList(const pandora::Cluster *const pCluster, const pandora::Track *const pMinTrack, const pandora::TrackVector &trackVector,
         pandora::ShowerProfilePlugin::ShowerPeakList &showersPhoton, pandora::ShowerProfilePlugin::ShowerPeakList &showersCharged) const;
 
     /**
@@ -258,8 +266,9 @@ private:
      *  @param  minDistance to receive the minimum distance to closest track to a cluster
      *  @param  pMinTrack to receive the address of the closest track to a cluster
      */
-    pandora::StatusCode GetMinDistanceToTrack(const pandora::Cluster *const pCluster, const pandora::TrackVector &trackVector,
-        float &minDistance, const pandora::Track *&pMinTrack) const;
+    pandora::StatusCode GetMinDistanceToTrack(const pandora::Cluster *const pCluster, float &minDistance, const pandora::Track *&pMinTrack) const;
+
+    mutable std::vector<PrecomputedTrack> m_precomputedTracks; ///< Per-Run cached sorted tracks with precomputed state at calorimeter
 
     // histogram functions
     /**

@@ -14,14 +14,53 @@
 
 #include "LCTopologicalAssociation/ProximityBasedMergingAlgorithm.h"
 
+#include <algorithm>
 #include <cmath>
-#include <unordered_map>
-#include <utility>
+#include <limits>
+#include <vector>
 
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    struct ClusterMergeInfo
+    {
+        const Cluster      *pCluster;
+        CartesianVector     centre;
+        float               radius;
+        unsigned int        innerLayer;
+        unsigned int        outerLayer;
+        unsigned int        showerStartLayer;
+        float               hadronicEnergy;
+        float               trackEnergySum;
+        bool                showerStartValid;
+        bool                canMerge;
+        bool                hasTracks;
+
+        ClusterMergeInfo(const Cluster *const pClu, const CartesianVector &c, const float r) :
+            pCluster(pClu),
+            centre(c),
+            radius(r),
+            innerLayer(pClu->GetInnerPseudoLayer()),
+            outerLayer(pClu->GetOuterPseudoLayer()),
+            showerStartLayer(0u),
+            hadronicEnergy(pClu->GetHadronicEnergy()),
+            trackEnergySum(0.f),
+            showerStartValid(false),
+            canMerge(true),
+            hasTracks(!pClu->GetAssociatedTrackList().empty())
+        {
+            const TrackList &trackList(pClu->GetAssociatedTrackList());
+            for (TrackList::const_iterator tIter = trackList.begin(), tIterEnd = trackList.end(); tIter != tIterEnd; ++tIter)
+                trackEnergySum += (*tIter)->GetEnergyAtDca();
+        }
+    };
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
 
 ProximityBasedMergingAlgorithm::ProximityBasedMergingAlgorithm() :
     m_canMergeMinMipFraction(0.7f),
@@ -59,157 +98,196 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
     // Apply preselection and order clusters by inner layer
     ClusterVector clusterVector;
+    clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         if (ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms))
             clusterVector.push_back(*iter);
     }
 
+    const size_t nClusters(clusterVector.size());
+    if (nClusters < 2u)
+        return STATUS_CODE_SUCCESS;
+
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Pre-compute cluster bounding spheres for the O(N_clusters^2) pair search below. The generic distance used to
-    // identify a merge is the perpendicular hit separation, gated by a parallel separation below m_maxParallelDistance,
-    // so any qualifying hit pair is within sqrt(m_maxGenericDistance^2 + m_maxParallelDistance^2) of each other.
-    // A pair whose bounding spheres are further apart than that cannot produce such a hit pair and is skipped without
-    // the expensive GetGenericDistanceBetweenClusters computation. The result is identical; merges recompute the
-    // affected sphere to stay exact.
     const float maxBoundingSeparation(std::sqrt(m_maxGenericDistance * m_maxGenericDistance + m_maxParallelDistance * m_maxParallelDistance));
+    const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
 
-    std::unordered_map<const Cluster*, std::pair<CartesianVector, float> > boundingSpheres;
-    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    std::vector<ClusterMergeInfo> infos;
+    infos.reserve(nClusters);
+    for (size_t k = 0; k < nClusters; ++k)
     {
         float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(*iter, radius));
-        boundingSpheres.emplace(*iter, std::make_pair(centre, radius));
+        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(clusterVector[k], radius));
+        infos.push_back(ClusterMergeInfo(clusterVector[k], centre, radius));
     }
 
-    // Examine pairs of clusters to evaluate merging suitability. Begin by comparing clusters in highest layers with those in lowest layers.
-    for (ClusterVector::reverse_iterator iterI = clusterVector.rbegin(), iterIEnd = clusterVector.rend(); iterI != iterIEnd; ++iterI)
+    std::vector<const CaloHitList *> daughterLayerLists;
+
+    for (int i = static_cast<int>(nClusters) - 1; i >= 0; --i)
     {
-        const Cluster *const pDaughterCluster = *iterI;
+        ClusterMergeInfo &dInfo(infos[i]);
+        const Cluster *const pDaughterCluster(dInfo.pCluster);
 
-        // Check to see if cluster has already been changed
-        if (NULL == pDaughterCluster)
+        if ((NULL == pDaughterCluster) || dInfo.hasTracks || !dInfo.canMerge)
             continue;
 
-        if (!pDaughterCluster->GetAssociatedTrackList().empty())
-            continue;
+        const unsigned int daughterInnerLayer(dInfo.innerLayer);
+        const unsigned int daughterOuterLayer(dInfo.outerLayer);
+        const float daughterHadronicEnergy(dInfo.hadronicEnergy);
 
-        if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pDaughterCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
-            continue;
+        const unsigned int startLayer(daughterInnerLayer);
+        const unsigned int endLayer(daughterInnerLayer + m_nGenericDistanceLayers);
+        const unsigned int minExamLayer((startLayer > m_nAdjacentLayersToExamine) ? (startLayer - m_nAdjacentLayersToExamine) : 0u);
+        const unsigned int maxExamLayer(endLayer + m_nAdjacentLayersToExamine);
+        const unsigned int nExamSlots(maxExamLayer - minExamLayer + 1u);
 
-        const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-        const unsigned int daughterOuterLayer(pDaughterCluster->GetOuterPseudoLayer());
-        const float daughterHadronicEnergy(pDaughterCluster->GetHadronicEnergy());
+        daughterLayerLists.assign(nExamSlots, NULL);
 
-        const std::pair<CartesianVector, float> daughterSphere(boundingSpheres.at(pDaughterCluster));
+        // Build hoisted daughter layer table and tight headSphere over layers <= maxExamLayer
+        const OrderedCaloHitList &ohlD(pDaughterCluster->GetOrderedCaloHitList());
+        float headSumX(0.f), headSumY(0.f), headSumZ(0.f);
+        unsigned int nHeadHits(0u);
 
-        const Cluster *pBestParentCluster(NULL);
-        float bestParentHadronicEnergy(0.);
+        for (OrderedCaloHitList::const_iterator lIter = ohlD.begin(), lIterEnd = ohlD.end(); lIter != lIterEnd; ++lIter)
+        {
+            const unsigned int layerD(lIter->first);
+            if (layerD > maxExamLayer)
+                break;
+
+            if (layerD >= minExamLayer)
+            {
+                daughterLayerLists[layerD - minExamLayer] = lIter->second;
+                for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
+                {
+                    const CartesianVector &pos((*hIter)->GetPositionVector());
+                    headSumX += pos.GetX();
+                    headSumY += pos.GetY();
+                    headSumZ += pos.GetZ();
+                    ++nHeadHits;
+                }
+            }
+        }
+
+        CartesianVector headCentre(dInfo.centre);
+        float headRadius(dInfo.radius);
+        if (nHeadHits > 0u)
+        {
+            const float invN(1.f / static_cast<float>(nHeadHits));
+            headCentre = CartesianVector(headSumX * invN, headSumY * invN, headSumZ * invN);
+            float maxHeadDist2(0.f);
+            for (unsigned int slot = 0u; slot < nExamSlots; ++slot)
+            {
+                const CaloHitList *const pList(daughterLayerLists[slot]);
+                if (NULL == pList)
+                    continue;
+                for (CaloHitList::const_iterator hIter = pList->begin(), hIterEnd = pList->end(); hIter != hIterEnd; ++hIter)
+                {
+                    const float d2(headCentre.GetDistanceSquared((*hIter)->GetPositionVector()));
+                    if (d2 > maxHeadDist2)
+                        maxHeadDist2 = d2;
+                }
+            }
+            headRadius = std::sqrt(maxHeadDist2);
+        }
+
+        int bestParentIdx(-1);
+        float bestParentHadronicEnergy(0.f);
         float minGenericDistance(m_maxGenericDistance);
 
-        for (ClusterVector::const_iterator iterJ = clusterVector.begin(), iterJEnd = clusterVector.end(); iterJ != iterJEnd; ++iterJ)
+        for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster = *iterJ;
+            ClusterMergeInfo &pInfo(infos[j]);
+            const Cluster *const pParentCluster(pInfo.pCluster);
 
-            // Check to see if cluster has already been changed
-            if ((NULL == pParentCluster) || (pDaughterCluster == pParentCluster))
+            if ((NULL == pParentCluster) || (i == static_cast<int>(j)) || !pInfo.canMerge)
                 continue;
 
-            if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
-                continue;
-
-            // Check level of overlap between clusters
-            const unsigned int parentInnerLayer(pParentCluster->GetInnerPseudoLayer());
-            const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
+            const unsigned int parentInnerLayer(pInfo.innerLayer);
+            const unsigned int parentOuterLayer(pInfo.outerLayer);
 
             if ((daughterInnerLayer < m_minClusterInnerLayer) && (parentInnerLayer < m_minClusterInnerLayer))
                 continue;
 
             const int layerSpan1(static_cast<int>(parentOuterLayer) - static_cast<int>(daughterInnerLayer));
             const int layerSpan2(static_cast<int>(daughterOuterLayer) - static_cast<int>(parentInnerLayer));
-            const int showerLayerSpan(static_cast<int>(daughterInnerLayer) - static_cast<int>(pParentCluster->GetShowerStartLayer(this->GetPandora())));
             const int layerSpan(std::min(layerSpan1, layerSpan2));
-
-            if ((layerSpan < m_minLayerSpan) || (showerLayerSpan < m_minShowerLayerSpan))
+            if (layerSpan < m_minLayerSpan)
                 continue;
 
-            // Check consistency of cluster energy and energy of associated tracks
-            float trackEnergySum(0.);
-            const TrackList &trackList(pParentCluster->GetAssociatedTrackList());
-
-            for (TrackList::const_iterator trackIter = trackList.begin(), trackIterEnd = trackList.end(); trackIter != trackIterEnd; ++trackIter)
-                trackEnergySum += (*trackIter)->GetEnergyAtDca();
-
-            const float parentHadronicEnergy(pParentCluster->GetHadronicEnergy());
-
-            if (trackEnergySum > 0.)
+            if (!pInfo.showerStartValid)
             {
-                const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
-                const float sigmaE(hadronicEnergyResolution * trackEnergySum / std::sqrt(trackEnergySum));
+                pInfo.showerStartLayer = pParentCluster->GetShowerStartLayer(this->GetPandora());
+                pInfo.showerStartValid = true;
+            }
 
+            const int showerLayerSpan(static_cast<int>(daughterInnerLayer) - static_cast<int>(pInfo.showerStartLayer));
+            if (showerLayerSpan < m_minShowerLayerSpan)
+                continue;
+
+            const float parentHadronicEnergy(pInfo.hadronicEnergy);
+            if (pInfo.trackEnergySum > 0.f)
+            {
+                const float sigmaE(hadronicEnergyResolution * pInfo.trackEnergySum / std::sqrt(pInfo.trackEnergySum));
                 if (sigmaE < std::numeric_limits<float>::epsilon())
                     return STATUS_CODE_FAILURE;
 
-                const float clusterEnergySum = (daughterHadronicEnergy + parentHadronicEnergy);
-
-                const float chi((clusterEnergySum - trackEnergySum) / sigmaE);
-                const float chi0((parentHadronicEnergy - trackEnergySum) / sigmaE);
+                const float clusterEnergySum(daughterHadronicEnergy + parentHadronicEnergy);
+                const float chi((clusterEnergySum - pInfo.trackEnergySum) / sigmaE);
+                const float chi0((parentHadronicEnergy - pInfo.trackEnergySum) / sigmaE);
 
                 if ((chi > m_maxTrackClusterChi) || ((chi * chi - chi0 * chi0) > m_maxTrackClusterDChi2))
                     continue;
             }
 
-            // Bounding-sphere pre-selection: a qualifying generic distance requires a hit pair within
-            // maxBoundingSeparation of each other, so pairs whose bounding spheres are further apart cannot merge and
-            // are skipped before the expensive GetGenericDistanceBetweenClusters computation. (Placed after the
-            // preceding energy-consistency check so the algorithm's control flow is byte-for-byte unchanged.)
-            const std::pair<CartesianVector, float> &parentSphere(boundingSpheres.at(pParentCluster));
-
-            if ((std::sqrt(daughterSphere.first.GetDistanceSquared(parentSphere.first)) - daughterSphere.second - parentSphere.second) > maxBoundingSeparation)
+            // Parent must have at least one layer in [startLayer, endLayer]
+            if ((parentOuterLayer < startLayer) || (parentInnerLayer > endLayer))
                 continue;
 
-            // Identify the best parent cluster candidate, which has the smallest generic distance
+            // Tight headSphere bounding check (squared, no sqrt)
+            const float maxAllowedCentreDist(maxBoundingSeparation + headRadius + pInfo.radius + 1e-2f);
+            if (headCentre.GetDistanceSquared(pInfo.centre) > (maxAllowedCentreDist * maxAllowedCentreDist))
+                continue;
+
             float genericDistance(std::numeric_limits<float>::max());
-            const unsigned int startLayer(daughterInnerLayer);
-            const unsigned int endLayer(daughterInnerLayer + m_nGenericDistanceLayers);
-
-            if (STATUS_CODE_SUCCESS != this->GetGenericDistanceBetweenClusters(pParentCluster, pDaughterCluster, startLayer, endLayer, genericDistance))
+            if (STATUS_CODE_SUCCESS != this->GetGenericDistanceBetweenClusters(pParentCluster, headCentre, headRadius, minExamLayer, maxExamLayer,
+                daughterLayerLists.data(), startLayer, endLayer, minGenericDistance, genericDistance))
+            {
                 continue;
+            }
 
             if ((genericDistance < minGenericDistance) ||
                 ((genericDistance == minGenericDistance) && (parentHadronicEnergy > bestParentHadronicEnergy)))
             {
                 minGenericDistance = genericDistance;
-                pBestParentCluster = pParentCluster;
+                bestParentIdx = static_cast<int>(j);
                 bestParentHadronicEnergy = parentHadronicEnergy;
             }
         }
 
-        // Check distance and inner layer separation for best parent candidate cluster and daughter cluster
-        if (NULL == pBestParentCluster)
+        if (bestParentIdx < 0)
             continue;
 
-        const CartesianVector parentInnerLayerCentroid(pBestParentCluster->GetCentroid(pBestParentCluster->GetInnerPseudoLayer()));
-        const CartesianVector daughterInnerLayerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
+        ClusterMergeInfo &bestPInfo(infos[bestParentIdx]);
+        const Cluster *const pBestParentCluster(bestPInfo.pCluster);
 
+        const CartesianVector parentInnerLayerCentroid(pBestParentCluster->GetCentroid(bestPInfo.innerLayer));
+        const CartesianVector daughterInnerLayerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
         const float innerLayerSeparation((parentInnerLayerCentroid - daughterInnerLayerCentroid).GetMagnitude());
 
         if (innerLayerSeparation > m_maxInnerLayerSeparation)
             continue;
 
-        // Finally, check to see if daughter cluster is likely to be a fragment of the parent cluster
         if (this->IsClusterFragment(pBestParentCluster, pDaughterCluster))
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            *iterI = NULL;
+            dInfo.pCluster = NULL;
 
-            // The parent has absorbed the daughter; recompute its bounding sphere so subsequent pair checks stay exact.
             float updatedRadius(0.f);
             const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            boundingSpheres.erase(pBestParentCluster);
-            boundingSpheres.emplace(pBestParentCluster, std::make_pair(updatedCentre, updatedRadius));
-            boundingSpheres.erase(pDaughterCluster);
+            bestPInfo = ClusterMergeInfo(pBestParentCluster, updatedCentre, updatedRadius);
+            bestPInfo.canMerge = ClusterHelper::CanMergeCluster(this->GetPandora(), pBestParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms);
         }
     }
 
@@ -218,50 +296,74 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-StatusCode ProximityBasedMergingAlgorithm::GetGenericDistanceBetweenClusters(const Cluster *const pParentCluster, const Cluster *const pDaughterCluster,
-    const unsigned int startLayer, const unsigned int endLayer, float &distance) const
+StatusCode ProximityBasedMergingAlgorithm::GetGenericDistanceBetweenClusters(const Cluster *const pParentCluster,
+    const CartesianVector &headCentre, const float headRadius,
+    const unsigned int minExamLayer, const unsigned int maxExamLayer, const CaloHitList *const *const daughterLayerLists,
+    const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const
 {
     bool distanceFound(false);
     float minDistance(std::numeric_limits<float>::max());
+    float activePerpCap(maxGenericDistCutoff);
+    const float initBound(maxGenericDistCutoff * 1.0001f + 1e-3f);
+    float minDistanceSqBound(initBound * initBound);
+    const float headRadiusScaled(headRadius * 1.0001f + 1e-2f);
+    const float maxHeadParallel(m_maxParallelDistance + headRadiusScaled);
 
     const OrderedCaloHitList &orderedCaloHitListP(pParentCluster->GetOrderedCaloHitList());
-    const OrderedCaloHitList &orderedCaloHitListD(pDaughterCluster->GetOrderedCaloHitList());
+    const unsigned int actualStart(std::max(startLayer, pParentCluster->GetInnerPseudoLayer()));
+    const unsigned int actualEnd(std::min(endLayer, pParentCluster->GetOuterPseudoLayer()));
 
-    for (unsigned int iLayer = startLayer; iLayer <= endLayer; ++iLayer)
+    for (unsigned int iLayer = actualStart; iLayer <= actualEnd; ++iLayer)
     {
         OrderedCaloHitList::const_iterator iterP = orderedCaloHitListP.find(iLayer);
-
         if (orderedCaloHitListP.end() == iterP)
             continue;
 
-        // Loop over hits in parent cluster that fall between specified layers
+        const unsigned int firstExaminationLayer((iLayer > m_nAdjacentLayersToExamine) ? (iLayer - m_nAdjacentLayersToExamine) : 0u);
+        const unsigned int lastExaminationLayer(std::min(maxExamLayer, iLayer + m_nAdjacentLayersToExamine));
+
         for (CaloHitList::const_iterator hitIterP = iterP->second->begin(), hitIterPEnd = iterP->second->end(); hitIterP != hitIterPEnd; ++hitIterP)
         {
             const CartesianVector &positionP((*hitIterP)->GetPositionVector());
             const CartesianVector &directionP((*hitIterP)->GetExpectedDirection());
 
-            // For each hit, consider distance to all hits in daughter cluster that lie within +/-m_nLayersToExamine
-            const unsigned int firstExaminationLayer((iLayer > m_nAdjacentLayersToExamine) ? iLayer - m_nAdjacentLayersToExamine : 0);
-            const unsigned int lastExaminationLayer(iLayer + m_nAdjacentLayersToExamine);
+            const CartesianVector headDiff(positionP - headCentre);
+            if (std::fabs(directionP.GetDotProduct(headDiff)) > maxHeadParallel)
+                continue;
+
+            const float maxHeadPerp(activePerpCap + headRadiusScaled);
+            if (directionP.GetCrossProduct(headDiff).GetMagnitudeSquared() > (maxHeadPerp * maxHeadPerp))
+                continue;
 
             for (unsigned int iExaminationLayer = firstExaminationLayer; iExaminationLayer <= lastExaminationLayer; ++iExaminationLayer)
             {
-                OrderedCaloHitList::const_iterator iterD = orderedCaloHitListD.find(iExaminationLayer);
-
-                if (orderedCaloHitListD.end() == iterD)
+                const CaloHitList *const pDaughterHits(daughterLayerLists[iExaminationLayer - minExamLayer]);
+                if (NULL == pDaughterHits)
                     continue;
 
-                for (CaloHitList::const_iterator hitIterD = iterD->second->begin(), hitIterDEnd = iterD->second->end(); hitIterD != hitIterDEnd; ++hitIterD)
+                for (CaloHitList::const_iterator hitIterD = pDaughterHits->begin(), hitIterDEnd = pDaughterHits->end(); hitIterD != hitIterDEnd; ++hitIterD)
                 {
                     const CartesianVector positionDifference(positionP - (*hitIterD)->GetPositionVector());
-
-                    const float perpendicularDistance((directionP.GetCrossProduct(positionDifference)).GetMagnitude());
                     const float parallelDistance(std::fabs(directionP.GetDotProduct(positionDifference)));
 
-                    if ((perpendicularDistance < minDistance) && (parallelDistance < m_maxParallelDistance))
+                    if (!(parallelDistance < m_maxParallelDistance))
+                        continue;
+
+                    const float perpDist2(directionP.GetCrossProduct(positionDifference).GetMagnitudeSquared());
+                    if (perpDist2 > minDistanceSqBound)
+                        continue;
+
+                    const float perpendicularDistance(std::sqrt(perpDist2));
+                    if (perpendicularDistance < minDistance)
                     {
                         distanceFound = true;
                         minDistance = perpendicularDistance;
+                        if (perpendicularDistance < activePerpCap)
+                        {
+                            activePerpCap = perpendicularDistance;
+                            const float b(perpendicularDistance * 1.0001f + 1e-4f);
+                            minDistanceSqBound = b * b;
+                        }
                     }
                 }
             }

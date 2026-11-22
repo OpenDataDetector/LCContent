@@ -17,25 +17,12 @@
 
 #include "LCObjects/LCTrack.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
 using namespace pandora;
-
-// setup templates for tracking track:pseudolayer pair
-namespace std
-{
-    template<>
-    struct hash<std::pair<const pandora::Track*,unsigned> >
-    {
-        std::size_t operator()(std::pair<const pandora::Track*,unsigned> const& tps) const 
-        {
-            std::size_t h1 = std::hash<const pandora::Track*>()(tps.first);
-            std::size_t h2 = std::hash<unsigned>()(tps.second);
-            return h1 ^ (h2 << 1);
-        }
-    };
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-//------------------------------------------------------------------------------------------------------------------------------------------
 
 namespace lc_content
 {
@@ -56,53 +43,111 @@ StatusCode TrackClusterAssociationAlgorithm::Run()
     const TrackList *pTrackList = nullptr;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pTrackList));
 
-    TrackVector trackVector(pTrackList->begin(), pTrackList->end());
-    std::sort(trackVector.begin(), trackVector.end(), PointerLessThan<Track>());
-
     const ClusterList *pClusterList = nullptr;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
     // Clear any existing track - cluster associations
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RemoveCurrentTrackClusterAssociations(*this));
 
-    HitKDTree hits_kdtree;
-    std::vector<HitKDNode> hit_nodes;
-    CaloHitList hit_list, clusterHits;
-    TracksToHitsInPseudoLayerMap tracks_to_hits;
-    HitsToClustersMap hits_to_clusters;
+    if (pTrackList->empty() || pClusterList->empty())
+        return STATUS_CODE_SUCCESS;
 
-    // build the kd-tree of hits from the input clusters and save the map of hits to clusters
+    // Collect only clusters with inner layer <= m_maxSearchLayer and hits in layers 0 .. m_maxSearchLayer
+    ClusterVector candClusters;
+    candClusters.reserve(pClusterList->size());
+
+    const unsigned int nSearchLayers(m_maxSearchLayer + 1u);
+    std::vector<std::vector<LayerClusterKDNode3D> > perLayerNodes(nSearchLayers);
+    std::vector<std::array<float, 3> > layerMin(nSearchLayers, std::array<float, 3>{ {0.f, 0.f, 0.f} });
+    std::vector<std::array<float, 3> > layerMax(nSearchLayers, std::array<float, 3>{ {0.f, 0.f, 0.f} });
+    unsigned int maxPresentLayer(0u);
+    bool anyHitInRange(false);
+
     for (const Cluster *const pCluster : *pClusterList)
     {
-        pCluster->GetOrderedCaloHitList().FillCaloHitList(clusterHits);
+        if ((0u == pCluster->GetNCaloHits()) || (pCluster->GetInnerPseudoLayer() > m_maxSearchLayer))
+            continue;
 
-        for (const CaloHit *const pCaloHit : clusterHits)
+        const uint32_t cid(static_cast<uint32_t>(candClusters.size()));
+        candClusters.push_back(pCluster);
+
+        const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+        for (OrderedCaloHitList::const_iterator iter = ohl.begin(), iterEnd = ohl.end(); iter != iterEnd; ++iter)
         {
-            hit_list.push_back(pCaloHit);
-            hits_to_clusters.emplace(pCaloHit, pCluster);
+            const unsigned int layer(iter->first);
+            if (layer > m_maxSearchLayer)
+                break;
+
+            if (layer > maxPresentLayer)
+                maxPresentLayer = layer;
+
+            std::vector<LayerClusterKDNode3D> &nodes(perLayerNodes[layer]);
+            std::array<float, 3> &lmin(layerMin[layer]);
+            std::array<float, 3> &lmax(layerMax[layer]);
+
+            for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+            {
+                const CartesianVector &pos((*hitIter)->GetPositionVector());
+                const bool firstInLayer(nodes.empty());
+                nodes.emplace_back(cid, pos.GetX(), pos.GetY(), pos.GetZ());
+
+                if (firstInLayer)
+                {
+                    lmin[0] = pos.GetX(); lmin[1] = pos.GetY(); lmin[2] = pos.GetZ();
+                    lmax[0] = pos.GetX(); lmax[1] = pos.GetY(); lmax[2] = pos.GetZ();
+                }
+                else
+                {
+                    lmin[0] = std::min(pos.GetX(), lmin[0]);
+                    lmin[1] = std::min(pos.GetY(), lmin[1]);
+                    lmin[2] = std::min(pos.GetZ(), lmin[2]);
+                    lmax[0] = std::max(pos.GetX(), lmax[0]);
+                    lmax[1] = std::max(pos.GetY(), lmax[1]);
+                    lmax[2] = std::max(pos.GetZ(), lmax[2]);
+                }
+                anyHitInRange = true;
+            }
         }
-        clusterHits.clear();
     }
 
-    KDTreeTesseract hitsBoundingRegion = fill_and_bound_4d_kd_tree(this, hit_list, hit_nodes, true);
-    hit_list.clear();
-    hits_kdtree.build(hit_nodes,hitsBoundingRegion);
-    hit_nodes.clear();
+    if (!anyHitInRange)
+        return STATUS_CODE_SUCCESS;
 
-    // move result caches out of the loop
-    ClusterSet nearby_clusters;
-    std::vector<HitKDNode> found_hits;
+    TrackVector trackVector;
+    trackVector.reserve(pTrackList->size());
+    for (const Track *const pTrack : *pTrackList)
+    {
+        if (pTrack->CanFormPfo() && pTrack->GetDaughterList().empty())
+            trackVector.push_back(pTrack);
+    }
 
-    // Look to make new associations
+    if (trackVector.empty())
+        return STATUS_CODE_SUCCESS;
+
+    std::sort(trackVector.begin(), trackVector.end(), PointerLessThan<Track>());
+
+    const unsigned int activeLayers(maxPresentLayer + 1u);
+    std::vector<LayerClusterKDTree3D> layerTrees(activeLayers);
+    for (unsigned int layer = 0u; layer < activeLayers; ++layer)
+    {
+        if (!perLayerNodes[layer].empty())
+        {
+            const KDTreeCube bounds(layerMin[layer][0], layerMax[layer][0],
+                layerMin[layer][1], layerMax[layer][1], layerMin[layer][2], layerMax[layer][2]);
+            layerTrees[layer].build(perLayerNodes[layer], bounds);
+        }
+    }
+
+    std::vector<uint32_t> seenStamp(candClusters.size(), 0u);
+    uint32_t curStamp(0u);
+    std::vector<uint32_t> nearbyClusterIds;
+    std::vector<uint8_t> cachedNonEmpty(activeLayers, 0u);
+    std::vector<std::vector<uint32_t> > cachedClustersPerLayer(activeLayers);
+    LCTrackStates singleStateVec;
+    singleStateVec.reserve(1u);
+
     for (const Track *const pTrack : trackVector)
     {
-        // Use only tracks that can be used to form a pfo
-        if (!pTrack->CanFormPfo())
-            continue;
-
-        if (!pTrack->GetDaughterList().empty())
-            continue;
-
         const Cluster *pBestCluster = nullptr;
         const Cluster *pBestLowEnergyCluster = nullptr;
 
@@ -112,83 +157,111 @@ StatusCode TrackClusterAssociationAlgorithm::Run()
         float minEnergyDifference(std::numeric_limits<float>::max());
         float minLowEnergyDifference(std::numeric_limits<float>::max());
 
-        LCTrackStates trackStates;
-        const LCTrack* lcTrack = dynamic_cast<const LCTrack*>(pTrack);
-        if( lcTrack )
+        const LCTrack *const lcTrack = dynamic_cast<const LCTrack *>(pTrack);
+        const LCTrackStates *pTrackStates = nullptr;
+        if (nullptr != lcTrack)
         {
-            trackStates = lcTrack->GetTrackStates();
+            pTrackStates = &(lcTrack->GetTrackStates());
         }
         else
         {
-            const TrackState &trackState(pTrack->GetTrackStateAtCalorimeter());
-            trackStates.push_back( trackState );
+            singleStateVec.clear();
+            singleStateVec.push_back(pTrack->GetTrackStateAtCalorimeter());
+            pTrackStates = &singleStateVec;
         }
 
-        for (auto const& trackState : trackStates)
+        if (pTrackStates->size() > 1u)
         {
-
-            const CartesianVector &trackPosition(trackState.GetPosition());
-
-
-            // short circuit this loop with a kd-tree search beforehand
-            // iterating over a std::map is expensive, avoid where possible
-            for (unsigned iPseudoLayer = 0; iPseudoLayer <= m_maxSearchLayer; ++iPseudoLayer)
+            for (unsigned int layer = 0u; layer < activeLayers; ++layer)
             {
-                // save the hash key since we may use it a few times
-                auto hash_key = std::make_pair(pTrack, iPseudoLayer);
-                // see if we have a cached search, otherwise do the search and cache
-                auto cached_result = tracks_to_hits.equal_range(hash_key);
-                if (cached_result.first != tracks_to_hits.end())
+                cachedNonEmpty[layer] = 0u;
+                cachedClustersPerLayer[layer].clear();
+            }
+        }
+
+        const bool multiState(pTrackStates->size() > 1u);
+        const float trackEnergyAtDca(pTrack->GetEnergyAtDca());
+
+        for (size_t si = 0, siEnd = pTrackStates->size(); si < siEnd; ++si)
+        {
+            const TrackState &trackState((*pTrackStates)[si]);
+            const CartesianVector &trackPosition(trackState.GetPosition());
+            const KDTreeCube searchRegionHits(build_3d_kd_search_region(trackPosition, m_parallelDistanceCut,
+                m_parallelDistanceCut, m_parallelDistanceCut));
+
+            ++curStamp;
+            nearbyClusterIds.clear();
+
+            for (unsigned int iPseudoLayer = 0u; iPseudoLayer < activeLayers; ++iPseudoLayer)
+            {
+                if (layerTrees[iPseudoLayer].empty())
+                    continue;
+
+                if (multiState && (0u != cachedNonEmpty[iPseudoLayer]))
                 {
-                    for (auto iter = cached_result.first; iter != cached_result.second; ++iter )
+                    const std::vector<uint32_t> &cached(cachedClustersPerLayer[iPseudoLayer]);
+                    for (size_t ci = 0, ciEnd = cached.size(); ci < ciEnd; ++ci)
                     {
-                        // build a list of nearby clusters
-                        nearby_clusters.insert(hits_to_clusters.find(iter->second)->second);
+                        const uint32_t cid(cached[ci]);
+                        if (seenStamp[cid] != curStamp)
+                        {
+                            seenStamp[cid] = curStamp;
+                            nearbyClusterIds.push_back(cid);
+                        }
                     }
                 }
                 else
                 {
-                    // do search and cache result
-                    KDTreeTesseract searchRegionHits = build_4d_kd_search_region(trackPosition, m_parallelDistanceCut, m_parallelDistanceCut, m_parallelDistanceCut, iPseudoLayer);
-                    hits_kdtree.search(searchRegionHits, found_hits);
-
-                    for (const auto &hit : found_hits)
+                    layerTrees[iPseudoLayer].searchUntil(searchRegionHits, [&](const LayerClusterKDNode3D &node) -> bool
                     {
-                        auto assc_cluster = hits_to_clusters.find(hit.data);
-                        if (assc_cluster != hits_to_clusters.end())
+                        const uint32_t cid(node.data);
+                        if (multiState)
                         {
-                            // cache all hits that are nearby the track
-                            tracks_to_hits.emplace(hash_key,hit.data);
-                            // add to the list of nearby clusters
-                            nearby_clusters.insert(assc_cluster->second);
+                            cachedNonEmpty[iPseudoLayer] = 1u;
+                            cachedClustersPerLayer[iPseudoLayer].push_back(cid);
                         }
-                    }
-                    found_hits.clear();
+                        if (seenStamp[cid] != curStamp)
+                        {
+                            seenStamp[cid] = curStamp;
+                            nearbyClusterIds.push_back(cid);
+                        }
+                        return true;
+                    });
                 }
             }
 
-            ClusterList nearbyClusterList(nearby_clusters.begin(), nearby_clusters.end());
-            nearbyClusterList.sort(SortingHelper::SortClustersByNHits);
-            nearby_clusters.clear();
+            if (nearbyClusterIds.empty())
+                continue;
 
-            // Identify the closest cluster and also the closest cluster below a specified hadronic energy threshold
-            for (const Cluster *const pCluster : nearbyClusterList)
+            if (nearbyClusterIds.size() > 1u)
             {
-                if (0 == pCluster->GetNCaloHits())
-                    continue;
+                std::sort(nearbyClusterIds.begin(), nearbyClusterIds.end(),
+                    [&](const uint32_t lhs, const uint32_t rhs) -> bool
+                    {
+                        if (lhs == rhs)
+                            return false;
+                        return SortingHelper::SortClustersByNHits(candClusters[lhs], candClusters[rhs]);
+                    });
+            }
+
+            for (size_t ci = 0, ciEnd = nearbyClusterIds.size(); ci < ciEnd; ++ci)
+            {
+                const Cluster *const pCluster(candClusters[nearbyClusterIds[ci]]);
 
                 float trackClusterDistance(std::numeric_limits<float>::max());
-                if (STATUS_CODE_SUCCESS != lc_content::ClusterHelper::GetTrackClusterDistance(&trackState, pCluster, m_maxSearchLayer, m_parallelDistanceCut,
-                    m_minTrackClusterCosAngle, trackClusterDistance))
+                if (STATUS_CODE_SUCCESS != lc_content::ClusterHelper::GetTrackClusterDistance(&trackState, pCluster, m_maxSearchLayer,
+                    m_parallelDistanceCut, m_minTrackClusterCosAngle, trackClusterDistance))
                 {
                     continue;
                 }
 
-                const float energyDifference(std::fabs(pCluster->GetHadronicEnergy() - pTrack->GetEnergyAtDca()));
+                const float cluHadEnergy(pCluster->GetHadronicEnergy());
+                const float energyDifference(std::fabs(cluHadEnergy - trackEnergyAtDca));
 
-                if (pCluster->GetHadronicEnergy() > m_lowEnergyCut)
+                if (cluHadEnergy > m_lowEnergyCut)
                 {
-                    if ((trackClusterDistance < minDistance) || ((trackClusterDistance == minDistance) && (energyDifference < minEnergyDifference)))
+                    if ((trackClusterDistance < minDistance) ||
+                        ((trackClusterDistance == minDistance) && (energyDifference < minEnergyDifference)))
                     {
                         minDistance = trackClusterDistance;
                         pBestCluster = pCluster;
@@ -197,19 +270,18 @@ StatusCode TrackClusterAssociationAlgorithm::Run()
                 }
                 else
                 {
-                    if ((trackClusterDistance < minLowEnergyDistance) || ((trackClusterDistance == minLowEnergyDistance) && (energyDifference < minLowEnergyDifference)))
+                    if ((trackClusterDistance < minLowEnergyDistance) ||
+                        ((trackClusterDistance == minLowEnergyDistance) && (energyDifference < minLowEnergyDifference)))
                     {
                         minLowEnergyDistance = trackClusterDistance;
                         pBestLowEnergyCluster = pCluster;
                         minLowEnergyDifference = energyDifference;
                     }
                 }
-            } // for all clusters
-        } //for all trackStates
+            }
+        }
 
-        // Apply a final track-cluster association distance cut
         const Cluster *pMatchedCluster = nullptr;
-
         if (nullptr != pBestCluster)
         {
             pMatchedCluster = pBestCluster;
@@ -219,12 +291,12 @@ StatusCode TrackClusterAssociationAlgorithm::Run()
             pMatchedCluster = pBestLowEnergyCluster;
         }
 
-        // Now make the association
         if (nullptr != pMatchedCluster)
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddTrackClusterAssociation(*this, pTrack, pMatchedCluster));
         }
-    } //for all tracks
+    }
+
     return STATUS_CODE_SUCCESS;
 }
 
