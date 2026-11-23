@@ -13,6 +13,10 @@
 
 #include "LCParticleId/PhotonReconstructionAlgorithm.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 using namespace pandora;
 
 namespace lc_content
@@ -40,11 +44,14 @@ PhotonReconstructionAlgorithm::PhotonReconstructionAlgorithm() :
     m_energyCutForPid2(0.5f),
     m_pidCut2(0.6f),
     m_pidCut3(0.4f),
-    // histogram related initialisation
     m_shouldMakePdfHistograms(false),
     m_shouldDrawPdfHistograms(false),
     m_nEnergyBins(0)
 {
+    for (unsigned int i = 0; i < 16u; ++i)
+        m_isFineGranularity[i] = -1;
+    for (unsigned int i = 0; i < 6u; ++i)
+        m_pdfSlots[i] = NULL;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -74,8 +81,26 @@ PhotonReconstructionAlgorithm::~PhotonReconstructionAlgorithm()
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+bool PhotonReconstructionAlgorithm::IsFineGranularity(const HitType hitType) const
+{
+    const unsigned int htIdx(static_cast<unsigned int>(hitType));
+    if (htIdx < 16u)
+    {
+        if (m_isFineGranularity[htIdx] < 0)
+            m_isFineGranularity[htIdx] = (PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(hitType) <= FINE) ? 1 : 0;
+        return (m_isFineGranularity[htIdx] != 0);
+    }
+
+    return (PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(hitType) <= FINE);
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 StatusCode PhotonReconstructionAlgorithm::Run()
 {
+    for (unsigned int i = 0; i < 16u; ++i)
+        m_isFineGranularity[i] = -1;
+
     // ATTN Implicit assumption that individual physical layers in the ECAL will always correspond to individual pseudo layers
     // Also ECAL BARREL has same layer as ECAL ENDCAP and ecal is the first inner detector
     if (m_transProfileEcalOnly && m_transProfileMaxLayer <= 0)
@@ -88,27 +113,63 @@ StatusCode PhotonReconstructionAlgorithm::Run()
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->InitialiseInputClusterListName(inputClusterListName));
     ClusterVector clusterVector;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CreateClustersOfInterest(clusterVector));
-    
+
     if (clusterVector.empty())
-      return STATUS_CODE_SUCCESS;
-    
+        return STATUS_CODE_SUCCESS;
+
     TrackVector trackVector;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetTrackVectors(trackVector));
 
     m_precomputedTracks.clear();
+    m_trackNodes.clear();
+    m_tracksKdTree.clear();
     m_precomputedTracks.reserve(trackVector.size());
-    for (size_t ti = 0, tiEnd = trackVector.size(); ti < tiEnd; ++ti)
+
+    if (!trackVector.empty())
     {
-        const Track *const pTrack(trackVector[ti]);
-        const TrackState &ts(pTrack->GetTrackStateAtCalorimeter());
-        const PrecomputedTrack pt = {
-            pTrack,
-            ts.GetPosition(),
-            ts.GetMomentum().GetUnitVector(),
-            pTrack->GetEnergyAtDca()
-        };
-        m_precomputedTracks.push_back(pt);
+        m_trackNodes.reserve(trackVector.size());
+        float tminX(0.f), tminY(0.f), tminZ(0.f);
+        float tmaxX(0.f), tmaxY(0.f), tmaxZ(0.f);
+
+        for (size_t ti = 0, tiEnd = trackVector.size(); ti < tiEnd; ++ti)
+        {
+            const Track *const pTrack(trackVector[ti]);
+            const TrackState &ts(pTrack->GetTrackStateAtCalorimeter());
+            const CartesianVector &pos(ts.GetPosition());
+            const PrecomputedTrack pt = {
+                pTrack,
+                pos,
+                ts.GetMomentum().GetUnitVector(),
+                pTrack->GetEnergyAtDca()
+            };
+            m_precomputedTracks.push_back(pt);
+            m_trackNodes.emplace_back(static_cast<uint32_t>(ti), pos.GetX(), pos.GetY(), pos.GetZ());
+
+            if (0u == ti)
+            {
+                tminX = tmaxX = pos.GetX();
+                tminY = tmaxY = pos.GetY();
+                tminZ = tmaxZ = pos.GetZ();
+            }
+            else
+            {
+                tminX = std::min(pos.GetX(), tminX);
+                tminY = std::min(pos.GetY(), tminY);
+                tminZ = std::min(pos.GetZ(), tminZ);
+                tmaxX = std::max(pos.GetX(), tmaxX);
+                tmaxY = std::max(pos.GetY(), tmaxY);
+                tmaxZ = std::max(pos.GetZ(), tmaxZ);
+            }
+        }
+
+        if (m_trackNodes.size() > 16u)
+        {
+            const KDTreeCube trackBounds(tminX, tmaxX, tminY, tmaxY, tminZ, tmaxZ);
+            m_tracksKdTree.build(m_trackNodes, trackBounds);
+        }
     }
+
+    ShowerProfilePlugin::ShowerPeakList showersPhoton, showersCharged;
 
     for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
     {
@@ -118,9 +179,10 @@ StatusCode PhotonReconstructionAlgorithm::Run()
 
         const Track *pMinTrack = NULL;
         float minDistance(std::numeric_limits<float>::max());
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetMinDistanceToTrack(pCluster, minDistance, pMinTrack));
+        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetMinDistanceToTrack(pCluster, m_minDistanceToTrackDivisionCut, minDistance, pMinTrack));
 
-        ShowerProfilePlugin::ShowerPeakList showersPhoton, showersCharged;
+        showersPhoton.clear();
+        showersCharged.clear();
         bool fromTrack(false);
         if (pMinTrack && minDistance < m_minDistanceToTrackDivisionCut)
         {
@@ -143,7 +205,8 @@ StatusCode PhotonReconstructionAlgorithm::Run()
         }
     }
 
-    std::vector<PrecomputedTrack>().swap(m_precomputedTracks);
+    m_precomputedTracks.clear();
+    m_tracksKdTree.clear();
 
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->RunNestedFragmentRemovalAlg());
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->ReplaceInputClusterList(inputClusterListName));
@@ -205,9 +268,8 @@ StatusCode PhotonReconstructionAlgorithm::GetTrackVectors(TrackVector &trackVect
 bool PhotonReconstructionAlgorithm::PassClusterQualityPreCut(const Cluster *const pCluster) const
 {
     return ((pCluster->GetElectromagneticEnergy() > m_minClusterEnergy) &&
-            (PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pCluster->GetInnerLayerHitType()) <= FINE));
+            this->IsFineGranularity(pCluster->GetInnerLayerHitType()));
 }
-
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -229,13 +291,57 @@ StatusCode PhotonReconstructionAlgorithm::GetTrackClusterShowerList(const Cluste
     return STATUS_CODE_SUCCESS;
 }
 
-
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 StatusCode PhotonReconstructionAlgorithm::CreatePhotons(const Cluster *const pCluster, const ShowerProfilePlugin::ShowerPeakList &showersPhoton, const bool isFromTrack) const
 {
-    // ATTN showersCharged or showersPhoton could empty
     if (showersPhoton.empty())
+    {
+        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->DeleteCluster(pCluster));
+        return STATUS_CODE_SUCCESS;
+    }
+
+    const size_t nPeaks(showersPhoton.size());
+    m_peakPassPreCut.assign(nPeaks, 0u);
+    m_peakSafeSkip.assign(nPeaks, 0u);
+    size_t nPassingPreCut(0u);
+
+    for (size_t iPeak = 0; iPeak < nPeaks; ++iPeak)
+    {
+        const ShowerProfilePlugin::ShowerPeak &showerPeak(showersPhoton[iPeak]);
+        const CaloHitList &hitList(showerPeak.GetPeakCaloHitList());
+
+        double emEnergySum(0.);
+        bool allFineHits(true);
+        float radLenSum(0.f);
+        for (CaloHitList::const_iterator hIter = hitList.begin(), hIterEnd = hitList.end(); hIter != hIterEnd; ++hIter)
+        {
+            const CaloHit *const pHit(*hIter);
+            emEnergySum += pHit->GetElectromagneticEnergy();
+            if (!this->IsFineGranularity(pHit->GetHitType()))
+                allFineHits = false;
+            radLenSum += pHit->GetNCellRadiationLengths();
+        }
+        const float peakEmEnergy(static_cast<float>(emEnergySum));
+
+        const bool passes(!hitList.empty() &&
+            (peakEmEnergy > m_minPeakEnergy) &&
+            (showerPeak.GetPeakRms() < m_maxPeakRms) &&
+            (showerPeak.GetRmsXYRatio() < m_maxRmsRatio));
+
+        if (passes)
+        {
+            m_peakPassPreCut[iPeak] = 1u;
+            ++nPassingPreCut;
+        }
+        else if (!hitList.empty() && allFineHits && (peakEmEnergy >= std::numeric_limits<float>::epsilon()) && (radLenSum > 0.f))
+        {
+            m_peakSafeSkip[iPeak] = 1u;
+        }
+    }
+
+    // If zero peaks pass cluster-independent quality cuts, usedCluster is guaranteed false: skip InitializeFragmentation / EndFragmentation
+    if (0u == nPassingPreCut)
     {
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->DeleteCluster(pCluster));
         return STATUS_CODE_SUCCESS;
@@ -247,7 +353,8 @@ StatusCode PhotonReconstructionAlgorithm::CreatePhotons(const Cluster *const pCl
 
     try
     {
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CreateClustersAndSetPhotonID(showersPhoton, pCluster->GetElectromagneticEnergy(), usedCluster, isFromTrack));
+        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CreateClustersAndSetPhotonID(showersPhoton, m_peakPassPreCut,
+            m_peakSafeSkip, pCluster->GetElectromagneticEnergy(), usedCluster, isFromTrack));
     }
     catch (const StatusCodeException &)
     {
@@ -280,17 +387,21 @@ StatusCode PhotonReconstructionAlgorithm::EndFragmentation(const bool usedCluste
 {
     const std::string &clusterListToSaveName((usedCluster) ? peakClusterListName : originalClusterListName);
     const std::string &clusterListToDeleteName((usedCluster) ? originalClusterListName : peakClusterListName);
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::EndFragmentation(*this, clusterListToSaveName,clusterListToDeleteName));
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::EndFragmentation(*this, clusterListToSaveName, clusterListToDeleteName));
     return STATUS_CODE_SUCCESS;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-StatusCode PhotonReconstructionAlgorithm::CreateClustersAndSetPhotonID(const ShowerProfilePlugin::ShowerPeakList &showersPhoton, const float wholeClusuterEnergy,
-    bool &usedCluster, const bool isFromTrack) const
+StatusCode PhotonReconstructionAlgorithm::CreateClustersAndSetPhotonID(const ShowerProfilePlugin::ShowerPeakList &showersPhoton,
+    const std::vector<uint8_t> &peakPassPreCut, const std::vector<uint8_t> &peakSafeSkip,
+    const float wholeClusuterEnergy, bool &usedCluster, const bool isFromTrack) const
 {
     for (unsigned int iPeak = 0, iPeakEnd = showersPhoton.size(); iPeak < iPeakEnd; ++iPeak)
     {
+        if ((0u == peakPassPreCut[iPeak]) && (0u != peakSafeSkip[iPeak]))
+            continue;
+
         const ShowerProfilePlugin::ShowerPeak &showerPeak(showersPhoton[iPeak]);
         const Cluster *pPeakCluster = NULL;
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CreateCluster(showerPeak, pPeakCluster));
@@ -323,13 +434,43 @@ StatusCode PhotonReconstructionAlgorithm::CreateCluster(const ShowerProfilePlugi
 StatusCode PhotonReconstructionAlgorithm::CheckAndSetPhotonID(const ShowerProfilePlugin::ShowerPeak &showerPeak, const Cluster *const pPeakCluster,
     const float wholeClusterEnergy, bool &isPhoton, const bool isFromTrack) const
 {
-    PDFVarFloatMap pdfVarFloatMap;
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CalculateForPhotonID(showerPeak, pPeakCluster, wholeClusterEnergy, pdfVarFloatMap));
-    if (this->IsPhoton(pPeakCluster, pdfVarFloatMap, isFromTrack))
+    const float peakRMS(showerPeak.GetPeakRms());
+    const float rmsRatio(showerPeak.GetRmsXYRatio());
+
+    float profileStart(0.f), profileDiscrepancy(0.f);
+    PandoraContentApi::GetPlugins(*this)->GetShowerProfilePlugin()->CalculateLongitudinalProfile(pPeakCluster, profileStart, profileDiscrepancy);
+
+    const float clusterEnergy(pPeakCluster->GetElectromagneticEnergy());
+    if (!((clusterEnergy > m_minPeakEnergy) &&
+          (peakRMS < m_maxPeakRms) &&
+          (rmsRatio < m_maxRmsRatio) &&
+          (profileStart < m_maxLongProfileStart) &&
+          (profileDiscrepancy < m_maxLongProfileDiscrepancy)))
+    {
+        return STATUS_CODE_SUCCESS;
+    }
+
+    const Track *pMinTrack = NULL;
+    float minDistance(std::numeric_limits<float>::max());
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetMinDistanceToTrack(pPeakCluster, m_minDistanceToTrackCutHigh, minDistance, pMinTrack));
+
+    if (!((minDistance > m_minDistanceToTrackCutLow) && (minDistance < m_minDistanceToTrackCutHigh)))
+        return STATUS_CODE_SUCCESS;
+
+    float pdfVars[6];
+    pdfVars[PEAKRMS] = peakRMS;
+    pdfVars[RMSXYRATIO] = rmsRatio;
+    pdfVars[LONGPROFILESTART] = profileStart;
+    pdfVars[LONGPROFILEDISCREPANCY] = profileDiscrepancy;
+    pdfVars[PEAKENERGYFRACTION] = clusterEnergy / wholeClusterEnergy;
+    pdfVars[MINDISTANCETOTRACK] = minDistance;
+
+    if (this->PassPhotonPIDCut(this->GetPIDForPhotonIDFast(clusterEnergy, pdfVars), clusterEnergy, isFromTrack))
     {
         isPhoton = true;
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->SetPhotonID(pPeakCluster));
     }
+
     return STATUS_CODE_SUCCESS;
 }
 
@@ -348,7 +489,7 @@ StatusCode PhotonReconstructionAlgorithm::CalculateForPhotonID(const ShowerProfi
 
     const Track *pMinTrack = NULL;
     float minDistance(std::numeric_limits<float>::max());
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetMinDistanceToTrack(pPeakCluster, minDistance, pMinTrack));
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetMinDistanceToTrack(pPeakCluster, m_minDistanceToTrackCutHigh, minDistance, pMinTrack));
 
     if ((!pdfVarFloatMap.insert(PDFVarFloatMap::value_type(PEAKRMS, peakRMS)).second) ||
         (!pdfVarFloatMap.insert(PDFVarFloatMap::value_type(RMSXYRATIO, rmsRatio)).second) ||
@@ -384,7 +525,7 @@ StatusCode PhotonReconstructionAlgorithm::SetPhotonID(const Cluster *const pPeak
 
 bool PhotonReconstructionAlgorithm::PassPhotonQualityCut(const float clusterEnergy, const PDFVarFloatMap &pdfVarFloatMap) const
 {
-    return ( clusterEnergy > m_minPeakEnergy &&
+    return (clusterEnergy > m_minPeakEnergy &&
         pdfVarFloatMap.find(PEAKRMS)->second < m_maxPeakRms &&
         pdfVarFloatMap.find(RMSXYRATIO)->second < m_maxRmsRatio &&
         pdfVarFloatMap.find(LONGPROFILESTART)->second < m_maxLongProfileStart &&
@@ -414,18 +555,37 @@ float PhotonReconstructionAlgorithm::GetPIDForPhotonID(const float clusterEnergy
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+float PhotonReconstructionAlgorithm::GetPIDForPhotonIDFast(const float clusterEnergy, const float pdfVars[6]) const
+{
+    double yes(1.f), no(1.f);
+    const unsigned int energyBin(this->GetEnergyBin(clusterEnergy));
+
+    for (unsigned int i = 0; i < 6u; ++i)
+    {
+        const LikelihoodPDFObject &likelihoodPDFObject(*m_pdfSlots[i]);
+        const float val(pdfVars[i]);
+        yes *= this->GetHistogramContent(likelihoodPDFObject.m_pSignalPDF[energyBin], val);
+        no  *= this->GetHistogramContent(likelihoodPDFObject.m_pBackgroundPDF[energyBin], val);
+    }
+    const double yesWeighted(yes * m_nSignalEvents[energyBin]), noWeighted(no * m_nBackgroundEvents[energyBin]);
+    return ((yesWeighted + noWeighted) > std::numeric_limits<double>::epsilon() ? static_cast<float>(yesWeighted / (yesWeighted + noWeighted)) : 0.f);
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 bool PhotonReconstructionAlgorithm::PassPhotonPIDCut(const float pid, const float clusterEnergy, const bool /*isFromTrack*/) const
 {
-    // ATTN isFromTrack is left for future if someone wants to have different cut for cluster close to track or not
     if (clusterEnergy < m_energyCutForPid1)
     {
         if (pid > m_pidCut1)
             return true;
-    }else if (clusterEnergy < m_energyCutForPid2)
+    }
+    else if (clusterEnergy < m_energyCutForPid2)
     {
         if (pid > m_pidCut2)
             return true;
-    }else
+    }
+    else
     {
         if (pid > m_pidCut3)
             return true;
@@ -448,7 +608,6 @@ StatusCode PhotonReconstructionAlgorithm::DeleteCluster(const Cluster *const pCl
 
 StatusCode PhotonReconstructionAlgorithm::RunNestedFragmentRemovalAlg() const
 {
-    // Run the daughter fragment merging algorithm, if provided
     if (!m_fragmentMergingAlgName.empty())
     {
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_fragmentMergingAlgName));
@@ -458,7 +617,7 @@ StatusCode PhotonReconstructionAlgorithm::RunNestedFragmentRemovalAlg() const
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-StatusCode PhotonReconstructionAlgorithm::ReplaceInputClusterList(const std::string  &inputClusterListName) const
+StatusCode PhotonReconstructionAlgorithm::ReplaceInputClusterList(const std::string &inputClusterListName) const
 {
     const std::string replacementListName(m_replaceCurrentClusterList ? m_clusterListName : inputClusterListName);
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::ReplaceCurrentList<Cluster>(*this, replacementListName));
@@ -468,7 +627,7 @@ StatusCode PhotonReconstructionAlgorithm::ReplaceInputClusterList(const std::str
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::Cluster *const pCluster,
-    float &minDistance, const pandora::Track *&pMinTrack) const
+    const float maxRelevantDistance, float &minDistance, const pandora::Track *&pMinTrack) const
 {
     minDistance = std::numeric_limits<float>::max();
     pMinTrack = NULL;
@@ -477,8 +636,8 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
         return STATUS_CODE_SUCCESS;
 
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
-    std::vector<CartesianVector> searchHitPositions;
-    searchHitPositions.reserve(pCluster->GetNCaloHits());
+    m_searchHitPositions.clear();
+    m_searchHitPositions.reserve(pCluster->GetNCaloHits());
 
     float sumX(0.f), sumY(0.f), sumZ(0.f);
     for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
@@ -489,22 +648,22 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
             const CartesianVector &pos((*hitIter)->GetPositionVector());
-            searchHitPositions.push_back(pos);
+            m_searchHitPositions.push_back(pos);
             sumX += pos.GetX();
             sumY += pos.GetY();
             sumZ += pos.GetZ();
         }
     }
 
-    if (searchHitPositions.empty())
+    if (m_searchHitPositions.empty())
         return STATUS_CODE_SUCCESS;
 
-    const float invN(1.f / static_cast<float>(searchHitPositions.size()));
+    const float invN(1.f / static_cast<float>(m_searchHitPositions.size()));
     const CartesianVector cluCentre(sumX * invN, sumY * invN, sumZ * invN);
     float maxRadiusSq(0.f);
-    for (size_t hi = 0, hiEnd = searchHitPositions.size(); hi < hiEnd; ++hi)
+    for (size_t hi = 0, hiEnd = m_searchHitPositions.size(); hi < hiEnd; ++hi)
     {
-        const float d2(cluCentre.GetDistanceSquared(searchHitPositions[hi]));
+        const float d2(cluCentre.GetDistanceSquared(m_searchHitPositions[hi]));
         if (d2 > maxRadiusSq)
             maxRadiusSq = d2;
     }
@@ -515,30 +674,30 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
     const float cluHadEnergy(pCluster->GetHadronicEnergy());
     float minEnergyDifference(std::numeric_limits<float>::max());
 
-    for (size_t ti = 0, tiEnd = m_precomputedTracks.size(); ti < tiEnd; ++ti)
+    auto evalCandidateTrack = [&](const size_t ti)
     {
         const PrecomputedTrack &tk(m_precomputedTracks[ti]);
         const CartesianVector centerDiff(cluCentre - tk.trackPosition);
 
         if (std::fabs(tk.trackDirection.GetDotProduct(centerDiff)) > maxParallelCentre)
-            continue;
+            return;
 
         if (minDistance < (std::numeric_limits<float>::max() * 0.1f))
         {
             const float maxCylDist(minDistance + cluRadius * 1.0001f + 1e-2f);
             if (tk.trackDirection.GetCrossProduct(centerDiff).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
-                continue;
+                return;
         }
 
         if (tk.trackDirection.GetCosOpeningAngle(cluInitialDir) < m_minTrackClusterCosAngle)
-            continue;
+            return;
 
         bool distanceFound(false);
         float minDistanceSquared(std::numeric_limits<float>::max());
 
-        for (size_t hi = 0, hiEnd = searchHitPositions.size(); hi < hiEnd; ++hi)
+        for (size_t hi = 0, hiEnd = m_searchHitPositions.size(); hi < hiEnd; ++hi)
         {
-            const CartesianVector positionDifference(searchHitPositions[hi] - tk.trackPosition);
+            const CartesianVector positionDifference(m_searchHitPositions[hi] - tk.trackPosition);
 
             if (std::fabs(tk.trackDirection.GetDotProduct(positionDifference)) > m_parallelDistanceCut)
                 continue;
@@ -552,7 +711,7 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
         }
 
         if (!distanceFound)
-            continue;
+            return;
 
         const float trackClusterDistance(std::sqrt(minDistanceSquared));
         const float energyDifference(std::fabs(cluHadEnergy - tk.energyAtDca));
@@ -563,6 +722,36 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
             minEnergyDifference = energyDifference;
             pMinTrack = tk.pTrack;
         }
+    };
+
+    if (m_tracksKdTree.empty())
+    {
+        for (size_t ti = 0, tiEnd = m_precomputedTracks.size(); ti < tiEnd; ++ti)
+            evalCandidateTrack(ti);
+    }
+    else
+    {
+        const float queryRadius(cluRadius * 1.0001f +
+            std::sqrt(m_parallelDistanceCut * m_parallelDistanceCut + maxRelevantDistance * maxRelevantDistance) * 1.001f + 1e-2f);
+        float queryRadiusSq(queryRadius * queryRadius);
+        const KDTreeCube searchBox(build_3d_kd_search_region(cluCentre, queryRadius, queryRadius, queryRadius));
+        const float queryPt[3] = { cluCentre.GetX(), cluCentre.GetY(), cluCentre.GetZ() };
+
+        m_candTrackIndices.clear();
+        m_tracksKdTree.searchRadiusBox(searchBox, queryPt, queryRadiusSq, [&](const TrackIndexKDNode3D &node)
+        {
+            const float dx(node.dims[0] - queryPt[0]);
+            const float dy(node.dims[1] - queryPt[1]);
+            const float dz(node.dims[2] - queryPt[2]);
+            if ((dx * dx + dy * dy + dz * dz) <= queryRadiusSq)
+                m_candTrackIndices.push_back(node.data);
+        });
+
+        if (m_candTrackIndices.size() > 1u)
+            std::sort(m_candTrackIndices.begin(), m_candTrackIndices.end());
+
+        for (size_t ci = 0, ciEnd = m_candTrackIndices.size(); ci < ciEnd; ++ci)
+            evalCandidateTrack(static_cast<size_t>(m_candTrackIndices[ci]));
     }
 
     return STATUS_CODE_SUCCESS;
@@ -662,7 +851,6 @@ StatusCode PhotonReconstructionAlgorithm::ReadHistogramSettings(const TiXmlHandl
     {
         return this->InitialiseHistogramReading();
     }
-    return STATUS_CODE_SUCCESS;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -671,7 +859,6 @@ StatusCode PhotonReconstructionAlgorithm::InitialiseHistogramWriting(const pando
 {
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, XmlHelper::ReadValue(xmlHandle, "NEnergyBins", m_nEnergyBins));
 
-    // ATTN Sanity check: m_nEnergyBins should have a reasonable value
     if (0 == m_nEnergyBins || 10000 < m_nEnergyBins)
     {
         std::cout << "PhotonReconstructionAlgorithm::InitialiseHistogramWriting - Invalid number PDF energy bins specified." << std::endl;
@@ -729,7 +916,6 @@ StatusCode PhotonReconstructionAlgorithm::InitialiseHistogramReading()
 
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->GetNEnergyBins(pdfXmlHandle, "NEnergyBins", m_nEnergyBins));
 
-    // ATTN Sanity check: m_nEnergyBins should have a reasonable value
     if (0 == m_nEnergyBins || 10000 < m_nEnergyBins)
     {
         std::cout << "PhotonReconstructionAlgorithm::InitialiseHistogramReading - Invalid number PDF energy bins specified." << std::endl;
@@ -771,6 +957,10 @@ StatusCode PhotonReconstructionAlgorithm::InitialisePDFVarLikelihoodPDFObjectMap
         return STATUS_CODE_FAILURE;
     if (false == m_pdfVarLikelihoodPDFMap.insert(PDFVarLikelihoodPDFMap::value_type(MINDISTANCETOTRACK, LikelihoodPDFObject("MinDistanceToTrack"))).second)
         return STATUS_CODE_FAILURE;
+
+    for (unsigned int i = 0; i < 6u; ++i)
+        m_pdfSlots[i] = &(m_pdfVarLikelihoodPDFMap.find(static_cast<PDFVar>(i))->second);
+
     return STATUS_CODE_SUCCESS;
 }
 
@@ -860,7 +1050,6 @@ float PhotonReconstructionAlgorithm::GetHistogramContent(const Histogram *const 
 
 pandora::StatusCode PhotonReconstructionAlgorithm::CreatePhotonsForTraining(const Cluster *const pCluster, const ShowerProfilePlugin::ShowerPeakList &showersPhoton)
 {
-    // ATTN showersCharged or showersPhoton could empty
     if (showersPhoton.empty())
     {
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->DeleteCluster(pCluster));
@@ -889,7 +1078,7 @@ pandora::StatusCode PhotonReconstructionAlgorithm::CreatePhotonsForTraining(cons
 
 StatusCode PhotonReconstructionAlgorithm::CreateClustersAndTrainPhotonID(const ShowerProfilePlugin::ShowerPeakList &showersPhoton, const float wholeClusuterEnergy)
 {
-for (unsigned int iPeak = 0, iPeakEnd = showersPhoton.size(); iPeak < iPeakEnd; ++iPeak)
+    for (unsigned int iPeak = 0, iPeakEnd = showersPhoton.size(); iPeak < iPeakEnd; ++iPeak)
     {
         const ShowerProfilePlugin::ShowerPeak &showerPeak(showersPhoton[iPeak]);
         const Cluster *pPeakCluster = NULL;
@@ -905,7 +1094,6 @@ StatusCode PhotonReconstructionAlgorithm::TrainPhotonID(const ShowerProfilePlugi
 {
     PDFVarFloatMap pdfVarFloatMap;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->CalculateForPhotonID(showerPeak, pPeakCluster, wholeClusuterEnergy, pdfVarFloatMap));
-    // ATTN when training the likelihood file, only write xml file. Do not read xml file
     if (this->PassPhotonQualityCut(pPeakCluster->GetElectromagneticEnergy(), pdfVarFloatMap))
     {
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->FillPdfHistograms(pPeakCluster, pdfVarFloatMap));
@@ -957,7 +1145,6 @@ StatusCode PhotonReconstructionAlgorithm::FillPdfHistograms(const pandora::Clust
 
 void PhotonReconstructionAlgorithm::NormalizeHistogram(Histogram *const pHistogram) const
 {
-    // ATTN normalise underflow and overflow bin
     const float cumulativeSum(pHistogram->GetCumulativeSum(pHistogram->GetUnderflowBinNumber(), pHistogram->GetOverflowBinNumber()));
     if (std::fabs(cumulativeSum) < std::numeric_limits<float>::epsilon())
     {

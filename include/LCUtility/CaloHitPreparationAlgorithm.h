@@ -10,15 +10,13 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "LCUtility/KDTreeLinkerAlgoT.h"
+
+#include <cstdint>
 #include <vector>
 
 namespace lc_content
 {
-
-template<typename, unsigned int> class KDTreeLinkerAlgo;
-template<typename, unsigned int> class KDTreeNodeInfoT;
-
-//------------------------------------------------------------------------------------------------------------------------------------------
 
 /**
  *  @brief  CaloHitPreparationAlgorithm class
@@ -28,8 +26,8 @@ class CaloHitPreparationAlgorithm : public pandora::Algorithm
 public:
     typedef KDTreeLinkerAlgo<const pandora::CaloHit*, 4> HitKDTree4D;
     typedef KDTreeNodeInfoT<const pandora::CaloHit*, 4> HitKDNode4D;
-    typedef KDTreeLinkerAlgo<const pandora::CaloHit*, 3> HitKDTree3D;
-    typedef KDTreeNodeInfoT<const pandora::CaloHit*, 3> HitKDNode3D;
+    typedef KDTreeLinkerAlgo<uint32_t, 3> HitKDTree3D;
+    typedef KDTreeNodeInfoT<uint32_t, 3> HitKDNode3D;
 
     /**
      *  @brief Default constructor
@@ -44,40 +42,19 @@ public:
 private:
     pandora::StatusCode Run();
 
-    /**
-     *  @brief  Initialize per-layer 3D kd-trees of the input hits to the preparation alg.
-     * 
-     *  @param  hitsByLayer -- the pseudolayer-partitioned calorimeter hit vectors
-     */
-    void InitializeKDTree(const std::vector<pandora::CaloHitVector> &hitsByLayer);
+    void InitializeKDTree(const unsigned int maxLayer);
 
-    /**
-     *  @brief  Calculate calo hit properties for a particular calo hit, through comparison with an ordered list of other hits.
-     * 
-     *  @param  pCaloHit the calo hit
-     */
-    void CalculateCaloHitProperties(const pandora::CaloHit *const pCaloHit);
+    void CalculateCaloHitProperties(const unsigned int pseudoLayer, const uint32_t selfLocalIdx,
+        const pandora::CaloHit *const pCaloHit);
 
-    /**
-     *  @brief  Count number of "nearby" hits using the isolation scheme, stopping once maxCountNeeded is reached
-     * 
-     *  @param  searchLayer the pseudolayer to search in
-     *  @param  pCaloHit the calo hit
-     *  @param  maxCountNeeded early-exit count threshold
-     * 
-     *  @return the number of nearby hits (capped at maxCountNeeded)
-     */
-    unsigned int IsolationCountNearbyHits(unsigned int searchLayer, const pandora::CaloHit *const pCaloHit, unsigned int maxCountNeeded);
+    template <bool IsSameLayer>
+    unsigned int IsolationCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
+        const pandora::CartesianVector &positionVector, const float positionMagnitudeSquared,
+        const float isolationCutDistanceSquared, const KDTreeCube &searchRegionIso,
+        const unsigned int maxCountNeeded) const;
 
-    /**
-     *  @brief  Count number of "nearby" hits using the mip identification scheme, stopping once m_mipMaxNearbyHits + 1 is reached
-     * 
-     *  @param  searchLayer the pseudolayer to search in
-     *  @param  pCaloHit the calo hit
-     * 
-     *  @return the number of nearby hits (capped at m_mipMaxNearbyHits + 1)
-     */
-    unsigned int MipCountNearbyHits(unsigned int searchLayer, const pandora::CaloHit *const pCaloHit);
+    unsigned int MipCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
+        const pandora::CaloHit *const pCaloHit) const;
 
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -94,8 +71,17 @@ private:
     unsigned int    m_mipNCellsForNearbyHit;            ///< Separation (in calo cells) for hits to be declared "nearby"
     unsigned int    m_mipMaxNearbyHits;                 ///< Max number of "nearby" hits for hit to be flagged as possible mip
 
-    std::vector<HitKDTree3D>    m_layerKdTrees;         ///< Per-pseudolayer 3D kd-trees in x,y,z (cleared at end of Run)
-    signed char                 m_isFineGranularity[16];///< Per-HitType granularity cache within Run
+    float                               m_mipSearchDistance;
+    float                               m_isoSearchDistanceFine;
+    float                               m_isoSearchDistanceCoarse;
+    unsigned int                        m_activeLayers;
+    pandora::CaloHitVector              m_inputHits;
+    pandora::CaloHitVector              m_sortedHits;
+    std::vector<unsigned int>           m_layerCounts;
+    std::vector<pandora::CaloHitVector> m_hitsByLayer;
+    std::vector<HitKDNode3D>            m_layerNodes;
+    std::vector<HitKDTree3D>            m_layerKdTrees;
+    signed char                         m_isFineGranularity[16];
 };
 
 } // namespace lc_content

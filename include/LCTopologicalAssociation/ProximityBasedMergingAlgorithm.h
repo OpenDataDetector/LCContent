@@ -10,6 +10,11 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "Objects/CartesianVector.h"
+
+#include <cstdint>
+#include <vector>
+
 namespace lc_content
 {
 
@@ -25,15 +30,34 @@ public:
     ProximityBasedMergingAlgorithm();
 
 private:
+    struct ClusterMergeInfo
+    {
+        const pandora::Cluster     *pCluster;
+        pandora::CartesianVector    centre;
+        float                       radius;
+        unsigned int                innerLayer;
+        unsigned int                outerLayer;
+        unsigned int                showerStartLayer;
+        float                       hadronicEnergy;
+        float                       trackEnergySum;
+        bool                        sphereValid;
+        bool                        showerStartValid;
+        bool                        canMerge;
+        bool                        hasTracks;
+
+        ClusterMergeInfo(const pandora::Cluster *const pClu);
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
     /**
-     *  @brief  Get generic distance between hits in parent cluster candidate and hoisted layer hit lists of daughter cluster
+     *  @brief  Get generic distance between hits in parent cluster candidate and flattened head hits of daughter cluster
      */
     pandora::StatusCode GetGenericDistanceBetweenClusters(const pandora::Cluster *const pParentCluster,
         const pandora::CartesianVector &headCentre, const float headRadius,
-        const unsigned int minExamLayer, const unsigned int maxExamLayer, const pandora::CaloHitList *const *const daughterLayerLists,
+        const unsigned int minExamLayer, const unsigned int maxExamLayer,
+        const pandora::CartesianVector *const daughterHeadPositions, const uint32_t *const daughterSlotOffsets,
         const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const;
 
     /**
@@ -45,6 +69,11 @@ private:
      *  @return boolean
      */
     bool IsClusterFragment(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster) const;
+
+    pandora::ClusterVector                  m_clusterVector;
+    std::vector<ClusterMergeInfo>           m_infos;
+    std::vector<pandora::CartesianVector>   m_daughterHeadPositions;
+    std::vector<uint32_t>                   m_daughterSlotOffsets;
 
     std::string     m_trackClusterAssociationAlgName;   ///< The name of the track-cluster association algorithm to run
 

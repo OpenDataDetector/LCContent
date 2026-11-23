@@ -35,36 +35,6 @@ public:
     ConeClusteringAlgorithm();
 
 private:
-    struct LayerSpan
-    {
-        unsigned int    layer;
-        uint32_t        offset;
-        uint32_t        count;
-    };
-
-    struct ClusterState
-    {
-        const pandora::Cluster                 *pCluster;
-        pandora::ClusterFitResult               fitResult;
-        unsigned int                            fittedNHits;
-        bool                                    isTrackSeeded;
-        pandora::CartesianVector                trackSeedPos;
-        pandora::CartesianVector                trackDirection;
-        uint64_t                                trackLikeBits[4];
-        std::vector<uint8_t>                    trackLikeExtra;
-        std::vector<pandora::CartesianVector>   hitPositions;
-        std::vector<LayerSpan>                  layerSpans;
-
-        ClusterState();
-
-        void AddHitPosition(const unsigned int layer, const pandora::CartesianVector &pos);
-        const LayerSpan *FindLayerSpan(const unsigned int searchLayer) const;
-        bool HasLayer(const unsigned int searchLayer) const;
-        void SetTrackLikeHitInLayer(const unsigned int layer);
-        bool HasTrackLikeHitInLayer(const unsigned int layer) const;
-        bool HasTrackLikeHitInRange(const int startLayer, const int endLayerExclusive) const;
-    };
-
     struct HitEvalContext
     {
         const pandora::CaloHit         *pCaloHit;
@@ -74,8 +44,114 @@ private:
         bool                            isFine;
         float                           cellLengthScale;
         float                           sameLayerDCut;
+        float                           invSameLayerCutSq;
         float                           tanConeAngle;
         float                           conePadTerm;
+    };
+
+    struct LayerSpan
+    {
+        unsigned int                    layer;
+        uint32_t                        offset;
+        uint32_t                        count;
+        float                           minX;
+        float                           minY;
+        float                           minZ;
+        float                           maxX;
+        float                           maxY;
+        float                           maxZ;
+        double                          sumPosX;
+        double                          sumPosY;
+        double                          sumPosZ;
+        pandora::CartesianVector        sumNormal;
+        float                           sumCellLengthScale;
+        float                           sumInputEnergy;
+        uint8_t                         fitPointState;
+        uint32_t                        fitPointIndex;
+
+        LayerSpan() :
+            layer(0u), offset(0u), count(0u),
+            minX(0.f), minY(0.f), minZ(0.f),
+            maxX(0.f), maxY(0.f), maxZ(0.f),
+            sumPosX(0.), sumPosY(0.), sumPosZ(0.),
+            sumNormal(0.f, 0.f, 0.f),
+            sumCellLengthScale(0.f),
+            sumInputEnergy(0.f),
+            fitPointState(0u),
+            fitPointIndex(0u)
+        {
+        }
+
+        pandora::CartesianVector GetCentroid() const;
+    };
+
+    struct ClusterState
+    {
+        const pandora::Cluster                 *pCluster;
+        const pandora::CaloHit                 *pFirstHit;
+        pandora::ClusterFitResult               fitResult;
+        unsigned int                            nCaloHits;
+        unsigned int                            nPossibleMipHits;
+        unsigned int                            fittedNHits;
+        double                                  hadronicEnergy;
+        float                                   trackSeedEnergy;
+        bool                                    isTrackSeeded;
+        mutable bool                            initialDirDirty;
+        mutable pandora::CartesianVector        initialDirection;
+        pandora::CartesianVector                innerExpectedDirSum;
+        pandora::CartesianVector                trackSeedPos;
+        pandora::CartesianVector                trackDirection;
+        uint64_t                                trackLikeBits[4];
+        std::vector<uint8_t>                    trackLikeExtra;
+        std::vector<pandora::CartesianVector>   hitPositions;
+        std::vector<LayerSpan>                  layerSpans;
+        pandora::ClusterFitPointList            cachedFitPoints;
+
+        ClusterState();
+
+        void Reset();
+        void RecordHit(const HitEvalContext &ctx);
+        const pandora::CartesianVector &GetInitialDirection() const;
+        const LayerSpan *FindLayerSpan(const unsigned int searchLayer) const;
+        bool HasLayer(const unsigned int searchLayer) const;
+        void SetTrackLikeHitInLayer(const unsigned int layer);
+        bool HasTrackLikeHitInLayer(const unsigned int layer) const;
+        bool HasTrackLikeHitInRange(const int startLayer, const int endLayerExclusive) const;
+    };
+
+    class ClusterStatePool
+    {
+    public:
+        ClusterStatePool() : m_activeSize(0u) {}
+
+        void clear() { m_activeSize = 0u; }
+
+        void reserve(const size_t n)
+        {
+            if (m_storage.capacity() < n)
+                m_storage.reserve(n);
+        }
+
+        size_t size() const { return m_activeSize; }
+
+        ClusterState &operator[](const size_t idx) { return m_storage[idx]; }
+        const ClusterState &operator[](const size_t idx) const { return m_storage[idx]; }
+
+        ClusterState &alloc()
+        {
+            if (m_activeSize == m_storage.size())
+            {
+                m_storage.emplace_back();
+                return m_storage[m_activeSize++];
+            }
+            ClusterState &st(m_storage[m_activeSize++]);
+            st.Reset();
+            return st;
+        }
+
+    private:
+        std::vector<ClusterState>   m_storage;
+        size_t                      m_activeSize;
     };
 
     struct CacheSlice
@@ -91,6 +167,38 @@ private:
     typedef KDTreeLinkerAlgo<uint32_t, 3> HitClusterKDTree3D;
     typedef KDTreeNodeInfoT<uint32_t, 3> HitClusterKDNode3D;
 
+    struct ScratchWorkspace
+    {
+        std::vector<HitKDNode4D>                hitNodes4D;
+        std::vector<const pandora::CaloHit *>   selectableHits;
+        std::vector<HitEvalContext>             hitContexts;
+        pandora::ClusterVector                  clusterVector;
+        ClusterStatePool                        clusterStates;
+        std::vector<TrackKDNode3D>              trackNodes;
+        std::vector<std::vector<uint32_t> >     layerSelectableIds;
+        std::vector<int32_t>                    selHitClusterId;
+        std::vector<int32_t>                    selHitLocalIdx;
+        std::vector<HitClusterKDTree3D>         layerClusteredTrees;
+        std::vector<uint32_t>                   seenStamp;
+        std::vector<TrackKDNode3D>              foundTracks;
+        std::vector<HitKDNode4D>                foundHits4D;
+        std::vector<uint32_t>                   nearbyTrackClusterIds;
+        std::vector<uint32_t>                   nearbyClusterIds;
+        std::vector<uint32_t>                   trackCachePool;
+        std::vector<uint32_t>                   hitCachePool;
+        std::vector<HitClusterKDNode3D>         clusteredLayerNodes;
+        mutable pandora::ClusterFitPointList    fitPoints;
+
+        // Per-layer FindHitsInSameLayer reusable buffers + circular ring buffer
+        std::vector<uint8_t>                    available;
+        std::vector<uint8_t>                    inWorklist;
+        std::vector<uint32_t>                   workRing;
+        std::vector<uint8_t>                    tracksCached;
+        std::vector<uint8_t>                    hitsCached;
+        std::vector<CacheSlice>                 trackSlices;
+        std::vector<CacheSlice>                 hitSlices;
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -98,12 +206,22 @@ private:
      *  @brief  Seed clusters with tracks and populate m_tracksKdTree with cluster indices
      */
     pandora::StatusCode SeedClustersAndBuildTrackKDTree(const pandora::TrackList *const pTrackList,
-        pandora::ClusterVector &clusterVector, std::vector<ClusterState> &clusterStates);
+        pandora::ClusterVector &clusterVector, ClusterStatePool &clusterStates);
 
     /**
      *  @brief  Incrementally update linear fit results only for clusters whose hit count changed since last fit
      */
-    void UpdateClusterFitResults(std::vector<ClusterState> &clusterStates) const;
+    void UpdateClusterFitResults(ClusterStatePool &clusterStates) const;
+
+    /**
+     *  @brief  Sort comparator matching SortingHelper::SortClustersByNHits using cached ClusterState fields
+     */
+    static bool SortClusterStatesByNHits(const ClusterState &lhs, const ClusterState &rhs);
+
+    /**
+     *  @brief  Point-to-LayerSpan AABB squared Euclidean distance
+     */
+    static float PointToSpanBoxDistSq(const float hx, const float hy, const float hz, const LayerSpan &span);
 
     /**
      *  @brief  Evaluate HitType granularity using per-Run cache
@@ -119,21 +237,13 @@ private:
      *  @brief  Match clusters to calo hits in previous pseudo layers
      */
     pandora::StatusCode FindHitsInPreviousLayers(const unsigned int pseudoLayer, const unsigned int minPseudoLayer,
-        const std::vector<uint32_t> &layerSelIds, const std::vector<const pandora::CaloHit *> &selectableHits,
-        const std::vector<HitClusterKDTree3D> &layerClusteredTrees, std::vector<int32_t> &selHitClusterId,
-        std::vector<ClusterState> &clusterStates, std::vector<uint32_t> &seenStamp, uint32_t &curStamp,
-        std::vector<TrackKDNode3D> &foundTracks, std::vector<uint32_t> &nearbyTrackClusterIds,
-        std::vector<uint32_t> &nearbyClusterIds);
+        const std::vector<uint32_t> &layerSelIds, uint32_t &curStamp);
 
     /**
      *  @brief  Match clusters to calo hits in current pseudo layer
      */
     pandora::StatusCode FindHitsInSameLayer(const unsigned int pseudoLayer, const std::vector<uint32_t> &layerSelIds,
-        const std::vector<const pandora::CaloHit *> &selectableHits, std::vector<int32_t> &selHitClusterId,
-        std::vector<int32_t> &selHitLocalIdx, pandora::ClusterVector &clusterVector, std::vector<ClusterState> &clusterStates,
-        std::vector<uint32_t> &seenStamp, uint32_t &curStamp, std::vector<TrackKDNode3D> &foundTracks,
-        std::vector<HitKDNode4D> &foundHits4D, std::vector<uint32_t> &trackCachePool, std::vector<uint32_t> &hitCachePool,
-        std::vector<uint32_t> &nearbyClusterIds);
+        uint32_t &curStamp);
 
     /**
      *  @brief  Get the "generic distance" between a calo hit and a cluster; the smaller the distance, the stronger the association
@@ -144,14 +254,15 @@ private:
     /**
      *  @brief  Get the generic distance between a calo hit and a cluster in the same pseudo layer
      */
-    pandora::StatusCode GetDistanceToHitInSameLayer(const HitEvalContext &ctx, const pandora::CartesianVector *const layerPositions,
-        const uint32_t nPositions, float &distance) const;
+    pandora::StatusCode GetDistanceToHitInSameLayer(const HitEvalContext &ctx, const LayerSpan &span,
+        const pandora::CartesianVector *const layerPositions, const float cutoff, float &distance) const;
 
     /**
      *  @brief  Get the smallest cone approach distance between a calo hit and contiguous cluster positions in searchLayer
      */
-    pandora::StatusCode GetConeApproachDistanceToHit(const HitEvalContext &ctx, const pandora::CartesianVector *const layerPositions,
-        const uint32_t nPositions, const pandora::CartesianVector &clusterDirection, const float maxRawDistance, float &distance) const;
+    pandora::StatusCode GetConeApproachDistanceToHit(const HitEvalContext &ctx, const LayerSpan &span,
+        const pandora::CartesianVector *const layerPositions, const pandora::CartesianVector &clusterDirection,
+        const float maxRawDistance, float &distance) const;
 
     /**
      *  @brief  Get the cone approach distance between a calo hit and a single point
@@ -168,17 +279,18 @@ private:
     /**
      *  @brief  Get the distance between a calo hit and the track seed (projected) position at the calorimeter surface
      */
-    pandora::StatusCode GetDistanceToTrackSeed(const ClusterState &state, const pandora::CaloHit *const pCaloHit,
+    pandora::StatusCode GetDistanceToTrackSeed(const ClusterState &state, const pandora::CartesianVector &hitPosition,
         const bool isFine, const float cellLengthScale, float &distance) const;
 
     /**
      *  @brief  Remove any empty clusters at the end of the algorithm
      */
-    pandora::StatusCode RemoveEmptyClusters(const pandora::ClusterVector &clusterVector) const;
+    pandora::StatusCode RemoveEmptyClusters(const pandora::ClusterVector &clusterVector, const ClusterStatePool &clusterStates) const;
 
-    TrackKDTree3D                   m_tracksKdTree;
-    HitKDTree4D                     m_hitsKdTree;
-    mutable signed char             m_isFineGranularity[16];
+    TrackKDTree3D                           m_tracksKdTree;
+    HitKDTree4D                             m_hitsKdTree;
+    ScratchWorkspace                        m_workspace;
+    mutable signed char                     m_isFineGranularity[16];
     mutable const pandora::GeometryManager *m_pGeometry;
 
     unsigned int    m_clusterSeedStrategy;          ///< Flag determining if and how clusters should be seeded with tracks

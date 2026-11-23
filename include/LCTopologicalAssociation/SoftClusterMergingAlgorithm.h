@@ -10,18 +10,14 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "LCUtility/KDTreeLinkerAlgoT.h"
+
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
 
 namespace lc_content
 {
-
-template<typename, unsigned int> class KDTreeLinkerAlgo;
-template<typename, unsigned int> class KDTreeNodeInfoT;
-class QuickUnion;
-
-//------------------------------------------------------------------------------------------------------------------------------------------
 
 /**
  *  @brief  SoftClusterMergingAlgorithm class
@@ -46,64 +42,36 @@ private:
 
     pandora::StatusCode Run();
 
-    /**
-     *  @brief  Get the input clusters
-     * 
-     *  @param  clusterList to receive the populated cluster list
-     *  @param  clusterListToNameMap to receive the populated cluster list to list name map
-     */
     void GetInputClusters(pandora::ClusterList &clusterList, ClusterListToNameMap &clusterListToNameMap) const;
-
-    /**
-     *  @brief  Whether a daughter candidate cluster is a "soft" cluster
-     * 
-     *  @param  pDaughterCluster address of the daughter candidate cluster
-     * 
-     *  @return boolean
-     */
     bool IsSoftCluster(const pandora::Cluster *const pDaughterCluster) const;
-
-    /**
-     *  @brief  Whether a soft daughter candidate cluster can be merged with a parent a specified distance away
-     * 
-     *  @param  pDaughterCluster address of the daughter candidate cluster
-     *  @param  closestDistance the closest distance between a pair of hits in the daughter and parent candidate clusters
-     * 
-     *  @return boolean
-     */
-    bool CanMergeSoftCluster(const pandora::Cluster *const pDaughterCluster, const float closestDistance) const;
-
-    /**
-     *  @brief  Compute upper bound on closestDistance accepted by CanMergeSoftCluster for pDaughterCluster
-     * 
-     *  @param  pDaughterCluster address of the daughter candidate cluster
-     *  @param  distanceCut granularity-dependent max cluster distance cut
-     * 
-     *  @return maximum acceptable closestDistance
-     */
+    bool CanNeverBeSoftInFuture(const pandora::Cluster *const pCluster) const;
+    bool CanMergeSoftCluster(const pandora::Cluster *const pDaughterCluster, const float closestDistance, const bool isOuterFine) const;
     float GetMaxAcceptableDistance(const pandora::Cluster *const pDaughterCluster, const float distanceCut) const;
 
-    /**
-     *  @brief  Merge a provided pair of parent and daughter clusters
-     * 
-     *  @param  pParentCluster the address of the parent cluster
-     *  @param  pDaughterCluster the address of the daughter cluster
-     *  @param  clusterListToNameMap the cluster list to list name map
-     */
     void MergeClusters(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster,
         const ClusterListToNameMap &clusterListToNameMap) const;
 
-    /**
-     *  @brief  Get the name of the cluster list in which a specified cluster can be found
-     * 
-     *  @param  pCluster address of the cluster
-     *  @param  clusterListToNameMap the cluster list to name map
-     *  @param  listName to receive the list name
-     */
     pandora::StatusCode GetClusterListName(const pandora::Cluster *const pCluster, const ClusterListToNameMap &clusterListToNameMap,
         std::string &listName) const;
 
+    uint32_t FindRootCluster(const uint32_t p);
+    void UniteClusters(const uint32_t p, const uint32_t q);
+
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
+
+    // Reusable scratch workspaces across reclustering calls
+    pandora::ClusterVector                  m_clusterVector;
+    std::vector<uint32_t>                   m_quickUnionId;
+    std::vector<uint8_t>                    m_canBeParent;
+    std::vector<uint8_t>                    m_canNeverBeSoft;
+    std::vector<uint8_t>                    m_isSoftNonParent;
+    std::vector<float>                      m_clusterHadEnergy;
+    std::vector<const pandora::CaloHit *>   m_allHits;
+    std::vector<uint32_t>                   m_hitToOrigCluster;
+    std::vector<std::vector<uint32_t> >     m_clusterHitIndices;
+    std::vector<HitIndexKDNode3D>           m_hitNodes;
+    HitIndexKDTree3D                        m_hitsKdTree3D;
+    std::vector<float>                      m_firstSearchRadius;
 
     bool                    m_shouldUseCurrentClusterList;          ///< Whether to use clusters from the current list in the algorithm
     bool                    m_updateCurrentTrackClusterAssociations;///< Whether to update track-cluster associations for current list

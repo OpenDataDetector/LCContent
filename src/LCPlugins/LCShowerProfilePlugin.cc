@@ -10,10 +10,63 @@
 
 #include "LCPlugins/LCShowerProfilePlugin.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 using namespace pandora;
 
 namespace lc_content
 {
+
+void LCShowerProfilePlugin::FlatShowerProfile::Reset(const int nBins, const size_t reserveHits)
+{
+    m_nBins = nBins;
+    const FlatBinEntry initEntry = { 0.f, -1, -1, -1, -1, 1u, 1u };
+    m_bins.assign(static_cast<size_t>(nBins) * static_cast<size_t>(nBins), initEntry);
+    m_hitArena.clear();
+    if (m_hitArena.capacity() < reserveHits)
+        m_hitArena.reserve(reserveHits);
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void LCShowerProfilePlugin::FlatShowerProfile::AppendUsedHit(const int uBin, const int vBin, const CaloHit *const pCaloHit)
+{
+    FlatBinEntry &entry(this->At(uBin, vBin));
+    const int32_t nodeIdx(static_cast<int32_t>(m_hitArena.size()));
+    m_hitArena.push_back({ pCaloHit, -1 });
+    if (entry.m_headIdx < 0)
+        entry.m_headIdx = nodeIdx;
+    else
+        m_hitArena[static_cast<size_t>(entry.m_tailIdx)].next = nodeIdx;
+    entry.m_tailIdx = nodeIdx;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void LCShowerProfilePlugin::FlatShowerProfile::AppendUnusedHit(const int uBin, const int vBin, const CaloHit *const pCaloHit)
+{
+    FlatBinEntry &entry(this->At(uBin, vBin));
+    const int32_t nodeIdx(static_cast<int32_t>(m_hitArena.size()));
+    m_hitArena.push_back({ pCaloHit, -1 });
+    if (entry.m_unusedHeadIdx < 0)
+        entry.m_unusedHeadIdx = nodeIdx;
+    else
+        m_hitArena[static_cast<size_t>(entry.m_unusedTailIdx)].next = nodeIdx;
+    entry.m_unusedTailIdx = nodeIdx;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void LCShowerProfilePlugin::FlatShowerProfile::Swap(FlatShowerProfile &other)
+{
+    std::swap(m_nBins, other.m_nBins);
+    m_bins.swap(other.m_bins);
+    m_hitArena.swap(other.m_hitArena);
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
 
 LCShowerProfilePlugin::LCShowerProfilePlugin() :
     m_showerStartMipFraction(0.8f),
@@ -30,9 +83,46 @@ LCShowerProfilePlugin::LCShowerProfilePlugin() :
     m_transProfilePeakFindingMetric(0),
     m_transProfileMinNBinsCut(2),
     m_transProfileTrackNearbyNSlices(3),
-    m_transProfileMinTrackToPeakCut(1.6),
-    m_transProfileMinDisTrackMatch(1.6)
+    m_transProfileMinTrackToPeakCut(1.6f),
+    m_transProfileMinDisTrackMatch(1.6f)
 {
+    for (int d2 = 0; d2 <= 3200; ++d2)
+        m_sqrtDist2Table[d2] = std::sqrt(static_cast<float>(d2));
+
+    for (unsigned int i = 0; i < 16u; ++i)
+        m_isFineGranularity[i] = -1;
+
+    this->InitLongProfileTables();
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void LCShowerProfilePlugin::InitLongProfileTables()
+{
+    m_longHalfT.resize(m_longProfileNBins);
+    m_longExpTerm.resize(m_longProfileNBins);
+    float t(0.f);
+    for (unsigned int iBin = 0; iBin < m_longProfileNBins; ++iBin)
+    {
+        t += m_longProfileBinWidth;
+        m_longHalfT[iBin] = t / 2.f;
+        m_longExpTerm[iBin] = std::exp(-t / 2.);
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+bool LCShowerProfilePlugin::IsFineGranularity(const HitType hitType) const
+{
+    const unsigned int htIdx(static_cast<unsigned int>(hitType));
+    if (htIdx < 16u)
+    {
+        if (m_isFineGranularity[htIdx] < 0)
+            m_isFineGranularity[htIdx] = (this->GetPandora().GetGeometry()->GetHitTypeGranularity(hitType) <= FINE) ? 1 : 0;
+        return (m_isFineGranularity[htIdx] != 0);
+    }
+
+    return (this->GetPandora().GetGeometry()->GetHitTypeGranularity(hitType) <= FINE);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -47,24 +137,29 @@ void LCShowerProfilePlugin::CalculateShowerStartLayer(const Cluster *const pClus
     bool foundLastForwardLayer(false);
     unsigned int currentShowerLayers(0), lastForwardLayer(outerLayer);
 
-    // Find two consecutive shower layers
+    OrderedCaloHitList::const_iterator iter(orderedCaloHitList.lower_bound(innerLayer));
+    const OrderedCaloHitList::const_iterator iterEnd(orderedCaloHitList.end());
+
+    // Find two consecutive shower layers using single forward map walk
     for (unsigned int iLayer = innerLayer; iLayer <= outerLayer; ++iLayer)
     {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
-        const bool isLayerPopulated((orderedCaloHitList.end() != iter) && !iter->second->empty());
+        while ((iter != iterEnd) && (iter->first < iLayer))
+            ++iter;
+
+        const bool isLayerPopulated((iter != iterEnd) && (iter->first == iLayer) && !iter->second->empty());
         float mipFraction(0.f);
 
         if (isLayerPopulated)
         {
             unsigned int nMipHits(0);
+            unsigned int nHitsInLayer(0);
 
             for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
             {
                 if ((*hitIter)->IsPossibleMip())
                     nMipHits++;
+                ++nHitsInLayer;
             }
-
-            const unsigned int nHitsInLayer(iter->second->size());
 
             if (0 == nHitsInLayer)
                 throw StatusCodeException(STATUS_CODE_FAILURE);
@@ -95,27 +190,30 @@ void LCShowerProfilePlugin::CalculateShowerStartLayer(const Cluster *const pClus
     unsigned int currentMipLayers(0);
     showerStartLayer = lastForwardLayer;
 
-    // Now go backwards to find two consecutive mip layers
-    for (unsigned int iLayer = lastForwardLayer; iLayer >= innerLayer; --iLayer)
+    // Now go backwards over populated layers using reverse map iterator
+    for (OrderedCaloHitList::const_reverse_iterator rIter = orderedCaloHitList.rbegin(), rIterEnd = orderedCaloHitList.rend();
+         rIter != rIterEnd; ++rIter)
     {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
-        const bool isLayerPopulated((orderedCaloHitList.end() != iter) && !iter->second->empty());
-
-        if (!isLayerPopulated)
+        const unsigned int iLayer(rIter->first);
+        if (iLayer > lastForwardLayer)
+            continue;
+        if (iLayer < innerLayer)
+            break;
+        if (rIter->second->empty())
             continue;
 
-        const unsigned int nHitsInLayer(iter->second->size());
-
-        if (0 == nHitsInLayer)
-            throw StatusCodeException(STATUS_CODE_FAILURE);
-
         unsigned int nMipHits(0);
+        unsigned int nHitsInLayer(0);
 
-        for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+        for (CaloHitList::const_iterator hitIter = rIter->second->begin(), hitIterEnd = rIter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
             if ((*hitIter)->IsPossibleMip())
                 nMipHits++;
+            ++nHitsInLayer;
         }
+
+        if (0 == nHitsInLayer)
+            throw StatusCodeException(STATUS_CODE_FAILURE);
 
         const float mipFraction(static_cast<float>(nMipHits) / static_cast<float>(nHitsInLayer));
 
@@ -129,7 +227,6 @@ void LCShowerProfilePlugin::CalculateShowerStartLayer(const Cluster *const pClus
             return;
         }
 
-        // Be careful when decrementing unsigned ints
         if (0 == iLayer)
             return;
     }
@@ -145,55 +242,60 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
     if ((clusterEnergy < std::numeric_limits<float>::epsilon()) || (pCluster->GetNCaloHits() < 1))
         throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
 
-    // Extract information from the cluster
-    if (this->GetPandora().GetGeometry()->GetHitTypeGranularity(pCluster->GetInnerLayerHitType()) > FINE)
+    if (!this->IsFineGranularity(pCluster->GetInnerLayerHitType()))
         return;
 
     const CartesianVector &clusterDirection(pCluster->GetFitToAllHitsResult().IsFitSuccessful() ?
         pCluster->GetFitToAllHitsResult().GetDirection() : pCluster->GetInitialDirection());
 
-    // Examine layers to construct profile
-    FloatVector profile(m_longProfileNBins, 0.f);
+    m_longProfile.assign(m_longProfileNBins, 0.f);
+    float *const profile(m_longProfile.data());
     float eCalEnergy(0.f), nRadiationLengths(0.f), nRadiationLengthsInLastLayer(0.f);
 
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
     const unsigned int innerPseudoLayer(pCluster->GetInnerPseudoLayer());
+    const unsigned int outerPseudoLayer(pCluster->GetOuterPseudoLayer());
     const unsigned int firstPseudoLayer(this->GetPandora().GetPlugins()->GetPseudoLayerPlugin()->GetPseudoLayerAtIp());
 
-    for (unsigned int iLayer = innerPseudoLayer, outerPseudoLayer = pCluster->GetOuterPseudoLayer(); iLayer <= outerPseudoLayer; ++iLayer)
-    {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
+    OrderedCaloHitList::const_iterator iter(orderedCaloHitList.lower_bound(innerPseudoLayer));
+    const OrderedCaloHitList::const_iterator iterEnd(orderedCaloHitList.end());
 
-        if ((orderedCaloHitList.end() == iter) || (iter->second->empty()))
+    for (unsigned int iLayer = innerPseudoLayer; iLayer <= outerPseudoLayer; ++iLayer)
+    {
+        while ((iter != iterEnd) && (iter->first < iLayer))
+            ++iter;
+
+        if ((iter == iterEnd) || (iter->first != iLayer) || iter->second->empty())
         {
             nRadiationLengths += nRadiationLengthsInLastLayer;
             continue;
         }
 
-        const unsigned int nHitsInLayer(iter->second->size());
-
-        if (0 == nHitsInLayer)
-            throw StatusCodeException(STATUS_CODE_FAILURE);
-
         // Extract information from calo hits
         bool isFineGranularity(true);
         float energyInLayer(0.f), nRadiationLengthsInLayer(0.f);
+        unsigned int nHitsInLayer(0u);
 
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
-            if (this->GetPandora().GetGeometry()->GetHitTypeGranularity((*hitIter)->GetHitType()) > FINE)
+            const CaloHit *const pHit(*hitIter);
+            if (!this->IsFineGranularity(pHit->GetHitType()))
             {
                 isFineGranularity = false;
                 break;
             }
 
-            energyInLayer += (*hitIter)->GetElectromagneticEnergy();
-            const float cosOpeningAngle(std::fabs((*hitIter)->GetCellNormalVector().GetCosOpeningAngle(clusterDirection)));
-            nRadiationLengthsInLayer += (*hitIter)->GetNCellRadiationLengths() / std::max(cosOpeningAngle, m_longProfileMinCosAngle);
+            energyInLayer += pHit->GetElectromagneticEnergy();
+            const float cosOpeningAngle(std::fabs(pHit->GetCellNormalVector().GetCosOpeningAngle(clusterDirection)));
+            nRadiationLengthsInLayer += pHit->GetNCellRadiationLengths() / std::max(cosOpeningAngle, m_longProfileMinCosAngle);
+            ++nHitsInLayer;
         }
 
         if (!isFineGranularity)
             break;
+
+        if (0u == nHitsInLayer)
+            throw StatusCodeException(STATUS_CODE_FAILURE);
 
         eCalEnergy += energyInLayer;
         nRadiationLengthsInLayer /= static_cast<float>(nHitsInLayer);
@@ -235,17 +337,20 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
     if ((0 == profileEndBin) || (eCalEnergy < std::numeric_limits<float>::epsilon()))
         throw StatusCodeException(STATUS_CODE_FAILURE);
 
-    // 2. Construct expected cluster profile
+    // 2. Construct expected cluster profile only up to profileEndBin using precomputed exp(-t/2.) table
     const double a(m_longProfileParameter0 + m_longProfileParameter1 * std::log(clusterEnergy / m_longProfileCriticalEnergy));
     const double gammaA(std::exp(lgamma(a)));
+    const float aMinus1F(static_cast<float>(a - 1.));
+    const double halfClusterEnergy(clusterEnergy / 2.);
 
-    float t(0.f);
-    FloatVector expectedProfile;
-    for (unsigned int iBin = 0; iBin < m_longProfileNBins; ++iBin)
+    if (m_expectedProfile.size() < profileEndBin)
+        m_expectedProfile.resize(profileEndBin);
+    float *const expectedProfile(m_expectedProfile.data());
+
+    for (unsigned int iBin = 0; iBin < profileEndBin; ++iBin)
     {
-        t += m_longProfileBinWidth;
-        expectedProfile.push_back(static_cast<float>(clusterEnergy / 2. * std::pow(t / 2.f, static_cast<float>(a - 1.)) *
-            std::exp(-t / 2.) * m_longProfileBinWidth / gammaA));
+        expectedProfile[iBin] = static_cast<float>(halfClusterEnergy * std::pow(m_longHalfT[iBin], aMinus1F) *
+            m_longExpTerm[iBin] * m_longProfileBinWidth / gammaA);
     }
 
     // 3. Compare the cluster profile with the expected profile
@@ -254,7 +359,7 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
 
     for (unsigned int iBinOffset = 0; iBinOffset < profileEndBin; ++iBinOffset)
     {
-        float profileDifference(0.);
+        float profileDifference(0.f);
 
         for (unsigned int iBin = 0; iBin < profileEndBin; ++iBin)
         {
@@ -278,7 +383,7 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
             break;
     }
 
-    profileStart =  binOffsetAtMinDifference * m_longProfileBinWidth;
+    profileStart = binOffsetAtMinDifference * m_longProfileBinWidth;
     profileDiscrepancy = minProfileDifference / eCalEnergy;
 }
 
@@ -287,16 +392,14 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
 void LCShowerProfilePlugin::CalculateTransverseProfile(const Cluster *const pCluster, const unsigned int maxPseudoLayer, ShowerPeakList &showerPeakList,
     const bool inclusiveMode) const
 {
-    // ATTN could combine trackless and tracked approach
-    TwoDShowerProfile showerProfile;
-    ShowerPeakObjectVector showerPeakObjectVector;
-    this->CalculateTracklessTransverseShowers(pCluster, maxPseudoLayer, showerProfile, showerPeakObjectVector);
+    m_peaksFirst.clear();
+    this->CalculateTracklessTransverseShowers(pCluster, maxPseudoLayer, inclusiveMode, m_profileFirst, m_peaksFirst);
 
     if (inclusiveMode)
-        this->AssociateUnavailableBinsToPeaks(showerProfile, showerPeakObjectVector);
+        this->AssociateUnavailableBinsToPeaks(m_profileFirst, m_peaksFirst);
 
     ShowerPeakList showerPeakListNonPhoton;
-    this->ConvertBinsToShowerLists(showerProfile, showerPeakObjectVector, showerPeakList, showerPeakListNonPhoton, inclusiveMode);
+    this->ConvertBinsToShowerLists(m_profileFirst, m_peaksFirst, showerPeakList, showerPeakListNonPhoton, inclusiveMode);
     std::sort(showerPeakList.begin(), showerPeakList.end(), LCShowerProfilePlugin::SortShowerPeakListByEnergy);
 }
 
@@ -305,55 +408,53 @@ void LCShowerProfilePlugin::CalculateTransverseProfile(const Cluster *const pClu
 void LCShowerProfilePlugin::CalculateTrackBasedTransverseProfile(const Cluster *const pCluster, const unsigned int maxPseudoLayer, const Track *const pMinTrack,
     const TrackVector &trackVector, ShowerPeakList &showerPeakListPhoton, ShowerPeakList &showerPeakListNonPhoton) const
 {
-    // TODO convert maxPseudoLayer into radiation length. Then decide how many slices to consider
     if (m_transProfileTrackNearbyNSlices > maxPseudoLayer || m_transProfileTrackNearbyNSlices == 0)
         throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
 
     const unsigned int pseudoLayerPerSlice(maxPseudoLayer / m_transProfileTrackNearbyNSlices);
 
-    // process first slice
-    TwoDShowerProfile showerProfileFirst;
-    ShowerPeakObjectVector showerPeakObjectVectorFirst;
-    TwoDBinVector trackProjectionVector;
-    this->CalculateTrackNearbyTransverseShowers(pCluster, pseudoLayerPerSlice, pMinTrack, trackVector, showerProfileFirst, showerPeakObjectVectorFirst, trackProjectionVector);
+    m_peaksFirst.clear();
+    m_trackProjections.clear();
+    this->CalculateTrackNearbyTransverseShowers(pCluster, pseudoLayerPerSlice, pMinTrack, trackVector,
+        m_profileFirst, m_peaksFirst, m_trackProjections);
 
     if (m_transProfileTrackNearbyNSlices > 1)
     {
         for (unsigned int nIter = 1, nIterEnd = m_transProfileTrackNearbyNSlices; nIter != nIterEnd; ++nIter)
         {
-            if (!this->HasPhotonCandidate(showerPeakObjectVectorFirst))
+            if (!this->HasPhotonCandidate(m_peaksFirst))
                 return;
 
-            const unsigned int pseudoLayerEnd(nIter == m_transProfileTrackNearbyNSlices - 1 ? maxPseudoLayer : pseudoLayerPerSlice * (nIter + 1));
+            const unsigned int pseudoLayerEnd((nIter == m_transProfileTrackNearbyNSlices - 1) ? maxPseudoLayer : pseudoLayerPerSlice * (nIter + 1));
 
-            TwoDShowerProfile showerProfileNext;
-            ShowerPeakObjectVector showerPeakObjectVectorNext;
-            this->CalculateTracklessTransverseShowers(pCluster, pseudoLayerEnd, showerProfileNext, showerPeakObjectVectorNext);
-            this->MarkPeaksCloseToTracks(trackProjectionVector, showerPeakObjectVectorNext);
-            this->MatchPeaksInTwoSlices(showerPeakObjectVectorFirst, showerPeakObjectVectorNext);
-            showerProfileFirst = showerProfileNext;
-            showerPeakObjectVectorFirst = showerPeakObjectVectorNext;
+            m_peaksNext.clear();
+            this->CalculateTracklessTransverseShowers(pCluster, pseudoLayerEnd, false, m_profileNext, m_peaksNext);
+            this->MarkPeaksCloseToTracks(m_trackProjections, m_peaksNext);
+            this->MatchPeaksInTwoSlices(m_peaksFirst, m_peaksNext);
+            m_profileFirst.Swap(m_profileNext);
+            m_peaksFirst.swap(m_peaksNext);
         }
     }
 
-    this->ConvertBinsToShowerLists(showerProfileFirst, showerPeakObjectVectorFirst, showerPeakListPhoton, showerPeakListNonPhoton, false);
+    this->ConvertBinsToShowerLists(m_profileFirst, m_peaksFirst, showerPeakListPhoton, showerPeakListNonPhoton, false);
     std::sort(showerPeakListPhoton.begin(), showerPeakListPhoton.end(), LCShowerProfilePlugin::SortShowerPeakListByEnergy);
     std::sort(showerPeakListNonPhoton.begin(), showerPeakListNonPhoton.end(), LCShowerProfilePlugin::SortShowerPeakListByEnergy);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::CalculateTracklessTransverseShowers(const Cluster *const pCluster, const unsigned int maxPseudoLayer, TwoDShowerProfile &showerProfile,
-    ShowerPeakObjectVector &showerPeakObjectVector) const
+void LCShowerProfilePlugin::CalculateTracklessTransverseShowers(const Cluster *const pCluster, const unsigned int maxPseudoLayer,
+    const bool inclusiveMode, FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
-    this->InitialiseTransverseProfile(pCluster, maxPseudoLayer, showerProfile);
+    this->InitialiseTransverseProfile(pCluster, maxPseudoLayer, inclusiveMode, showerProfile);
     this->ProcessShowerProfile(showerProfile, showerPeakObjectVector);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::CalculateTrackNearbyTransverseShowers(const Cluster *const pCluster, const unsigned int maxPseudoLayer, const Track *const pMinTrack,
-    const TrackVector &trackVector, TwoDShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector, TwoDBinVector &trackProjectionVector) const
+void LCShowerProfilePlugin::CalculateTrackNearbyTransverseShowers(const Cluster *const pCluster, const unsigned int maxPseudoLayer,
+    const Track *const pMinTrack, const TrackVector &trackVector, FlatShowerProfile &showerProfile,
+    ShowerPeakObjectVector &showerPeakObjectVector, TwoDBinVector &trackProjectionVector) const
 {
     this->InitialiseTransverseProfileWithTracks(pCluster, maxPseudoLayer, pMinTrack, trackVector, showerProfile, trackProjectionVector);
     this->ProcessShowerProfile(showerProfile, showerPeakObjectVector);
@@ -362,29 +463,23 @@ void LCShowerProfilePlugin::CalculateTrackNearbyTransverseShowers(const Cluster 
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::CreateEmptyTwoDShowerProfile(TwoDShowerProfile &twoDShowerProfile) const
-{
-    twoDShowerProfile = TwoDShowerProfile(m_transProfileNBins, ShowerProfile(m_transProfileNBins, ShowerProfileEntry()));
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-void LCShowerProfilePlugin::InitialiseTransverseProfile(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer, TwoDShowerProfile &showerProfile) const
+void LCShowerProfilePlugin::InitialiseTransverseProfile(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer,
+    const bool inclusiveMode, FlatShowerProfile &showerProfile) const
 {
     CartesianVector innerLayerCentroid(0.f, 0.f, 0.f), uAxis(0.f, 0.f, 0.f), vAxis(0.f, 0.f, 0.f);
     this->CalculateProjectionAxes(pCluster, innerLayerCentroid, uAxis, vAxis);
-    this->InitialiseTwoDShowerProfile(pCluster, maxPseudoLayer, innerLayerCentroid, uAxis, vAxis, showerProfile);
+    this->InitialiseTwoDShowerProfile(pCluster, maxPseudoLayer, innerLayerCentroid, uAxis, vAxis, inclusiveMode, showerProfile);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::InitialiseTransverseProfileWithTracks(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer, const Track *const pMinTrack,
-    const TrackVector &trackVector, TwoDShowerProfile &showerProfile, TwoDBinVector &trackProjectionVector) const
+void LCShowerProfilePlugin::InitialiseTransverseProfileWithTracks(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer,
+    const Track *const pMinTrack, const TrackVector &trackVector, FlatShowerProfile &showerProfile, TwoDBinVector &trackProjectionVector) const
 {
     CartesianVector innerLayerCentroid(0.f, 0.f, 0.f), uAxis(0.f, 0.f, 0.f), vAxis(0.f, 0.f, 0.f);
     this->CalculateProjectionAxes(pCluster, innerLayerCentroid, uAxis, vAxis, pMinTrack);
     this->FindTracksProjection(pCluster, trackVector, innerLayerCentroid, uAxis, vAxis, trackProjectionVector);
-    this->InitialiseTwoDShowerProfile(pCluster, maxPseudoLayer, innerLayerCentroid, uAxis, vAxis, showerProfile);
+    this->InitialiseTwoDShowerProfile(pCluster, maxPseudoLayer, innerLayerCentroid, uAxis, vAxis, false, showerProfile);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -393,35 +488,42 @@ void LCShowerProfilePlugin::CalculateProjectionAxes(const Cluster *const pCluste
     CartesianVector &vAxis, const Track *const pMinTrack) const
 {
     innerLayerCentroid = pMinTrack ? (pMinTrack->GetTrackStateAtCalorimeter()).GetPosition() : pCluster->GetCentroid(pCluster->GetInnerPseudoLayer());
-    if ( innerLayerCentroid.GetMagnitudeSquared() < std::numeric_limits<float>::epsilon())
+    if (innerLayerCentroid.GetMagnitudeSquared() < std::numeric_limits<float>::epsilon())
     {
         throw StatusCodeException(STATUS_CODE_FAILURE);
     }
-    // ATTN, innerLayerCentroid could be in Z direction only; choose x direction
-    if (std::fabs(innerLayerCentroid.GetX())< std::numeric_limits<float>::epsilon() && std::fabs(innerLayerCentroid.GetY()) < std::numeric_limits<float>::epsilon())
+
+    if ((std::fabs(innerLayerCentroid.GetX()) < std::numeric_limits<float>::epsilon()) &&
+        (std::fabs(innerLayerCentroid.GetY()) < std::numeric_limits<float>::epsilon()))
     {
         uAxis.SetValues(1.f, 0.f, 0.f);
     }
     else
     {
-        uAxis = (CartesianVector(innerLayerCentroid.GetY(), -innerLayerCentroid.GetX(), 0.f).GetUnitVector());
+        uAxis = CartesianVector(innerLayerCentroid.GetY(), -innerLayerCentroid.GetX(), 0.f).GetUnitVector();
     }
-    vAxis = (uAxis.GetCrossProduct(innerLayerCentroid).GetUnitVector());
+    vAxis = uAxis.GetCrossProduct(innerLayerCentroid).GetUnitVector();
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::InitialiseTwoDShowerProfile(const Cluster *const pCluster, const unsigned int maxPseudoLayer, const CartesianVector &innerLayerCentroid,
-    const CartesianVector &uAxis, const CartesianVector &vAxis, TwoDShowerProfile &showerProfile) const
+void LCShowerProfilePlugin::InitialiseTwoDShowerProfile(const Cluster *const pCluster, const unsigned int maxPseudoLayer,
+    const CartesianVector &innerLayerCentroid, const CartesianVector &uAxis, const CartesianVector &vAxis,
+    const bool inclusiveMode, FlatShowerProfile &showerProfile) const
 {
-    this->CreateEmptyTwoDShowerProfile(showerProfile);
+    showerProfile.Reset(m_transProfileNBins, pCluster->GetNCaloHits());
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
     const int nOffsetBins(m_transProfileNBins / 2);
+
     for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
     {
+        const unsigned int pseudoLayer(iter->first);
+        if (!inclusiveMode && (pseudoLayer > maxPseudoLayer))
+            break;
+
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
-            const CaloHit *const pCaloHit = *hitIter;
+            const CaloHit *const pCaloHit(*hitIter);
             const float cellLengthScale(pCaloHit->GetCellLengthScale());
 
             if (cellLengthScale < std::numeric_limits<float>::epsilon())
@@ -431,21 +533,21 @@ void LCShowerProfilePlugin::InitialiseTwoDShowerProfile(const Cluster *const pCl
             this->FindHitPositionProjection(pCaloHit->GetPositionVector(), innerLayerCentroid, uAxis, vAxis, nOffsetBins, cellLengthScale, uBin, vBin);
             if ((uBin >= 0) && (vBin >= 0) && (uBin < m_transProfileNBins) && (vBin < m_transProfileNBins))
             {
-                if (iter->first > maxPseudoLayer)
+                if (pseudoLayer > maxPseudoLayer)
                 {
-                    showerProfile[uBin][vBin].m_unusedCaloHitList.push_back(pCaloHit);
+                    showerProfile.AppendUnusedHit(uBin, vBin, pCaloHit);
                 }
                 else
                 {
-                    showerProfile[uBin][vBin].m_energy += pCaloHit->GetElectromagneticEnergy();
-                    showerProfile[uBin][vBin].m_caloHitList.push_back(pCaloHit);
+                    showerProfile.At(uBin, vBin).m_energy += pCaloHit->GetElectromagneticEnergy();
+                    showerProfile.AppendUsedHit(uBin, vBin, pCaloHit);
                 }
             }
-            else
+            else if (inclusiveMode)
             {
                 int uEdgeBin(0), vEdgeBin(0);
                 this->FindBoundaryBins(uBin, vBin, 0, m_transProfileNBins - 1, 0, m_transProfileNBins - 1, uEdgeBin, vEdgeBin);
-                showerProfile[uEdgeBin][vEdgeBin].m_unusedCaloHitList.push_back(pCaloHit);
+                showerProfile.AppendUnusedHit(uEdgeBin, vEdgeBin, pCaloHit);
             }
         }
     }
@@ -460,7 +562,7 @@ void LCShowerProfilePlugin::FindTracksProjection(const Cluster *const pCluster, 
     const int nOffsetBins(m_transProfileNBins / 2);
     for (TrackVector::const_iterator iter = trackVector.begin(), iterEnd = trackVector.end(); iter != iterEnd; ++iter)
     {
-        const Track * pTrack = *iter;
+        const Track *const pTrack(*iter);
         if (!pTrack->CanFormClusterlessPfo() && !pTrack->CanFormPfo()) continue;
         if (!(pTrack->GetDaughterList()).empty()) continue;
 
@@ -468,7 +570,7 @@ void LCShowerProfilePlugin::FindTracksProjection(const Cluster *const pCluster, 
         this->FindHitPositionProjection((pTrack->GetTrackStateAtCalorimeter()).GetPosition(), innerLayerCentroid, uAxis, vAxis, nOffsetBins, cellLengthScale, uBin, vBin);
         if ((uBin >= 0) && (vBin >= 0) && (uBin < m_transProfileNBins) && (vBin < m_transProfileNBins))
         {
-            trackProjectionVector.push_back(std::make_pair(uBin,vBin));
+            trackProjectionVector.push_back(std::make_pair(uBin, vBin));
         }
     }
 }
@@ -477,7 +579,6 @@ void LCShowerProfilePlugin::FindTracksProjection(const Cluster *const pCluster, 
 
 float LCShowerProfilePlugin::GetCellLengthScale(const Cluster *const pCluster) const
 {
-    // ATTN This is not robust against step changes in ECAL cell sizes
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
 
     if (orderedCaloHitList.empty())
@@ -494,16 +595,34 @@ float LCShowerProfilePlugin::GetCellLengthScale(const Cluster *const pCluster) c
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::MaskLowHeightRegions(TwoDShowerProfile &showerProfile) const
+void LCShowerProfilePlugin::MaskLowHeightRegions(FlatShowerProfile &showerProfile) const
+{
+    const size_t totalBins(showerProfile.m_bins.size());
+    FlatBinEntry *const bins(showerProfile.m_bins.data());
+    for (size_t idx = 0; idx < totalBins; ++idx)
+    {
+        if (bins[idx].m_energy < m_transProfilePeakThreshold)
+        {
+            bins[idx].m_isAvailable = 0u;
+            bins[idx].m_potentialPeak = 0u;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void LCShowerProfilePlugin::FindRawPeaksInTwoDShowerProfile(FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
     for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
     {
         for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
         {
-            if (showerProfile[uBin][vBin].m_energy < m_transProfilePeakThreshold)
+            const FlatBinEntry &entry(showerProfile.At(uBin, vBin));
+            if (0u == entry.m_isAvailable)
+                continue;
+            if ((0u != entry.m_potentialPeak) && this->IsPeak(showerProfile, uBin, vBin))
             {
-                showerProfile[uBin][vBin].m_isAvailable = false;
-                showerProfile[uBin][vBin].m_potentialPeak = false;
+                showerPeakObjectVector.emplace_back(showerProfile.At(uBin, vBin).m_energy, uBin, vBin);
             }
         }
     }
@@ -511,39 +630,23 @@ void LCShowerProfilePlugin::MaskLowHeightRegions(TwoDShowerProfile &showerProfil
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::FindRawPeaksInTwoDShowerProfile(TwoDShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
+void LCShowerProfilePlugin::AssociateUnavailableBinsToPeaks(const FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
+    if (showerPeakObjectVector.empty())
+        return;
+
     for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
     {
         for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
         {
-            if (!showerProfile[uBin][vBin].m_isAvailable)
-                continue;
-            if (showerProfile[uBin][vBin].m_potentialPeak && this->IsPeak(showerProfile,uBin,vBin))
-            {
-                ShowerPeakObject showerPeakObject(showerProfile[uBin][vBin].m_energy, uBin, vBin);
-                showerPeakObjectVector.push_back(showerPeakObject);
-            }
-        }
-    }
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-void LCShowerProfilePlugin::AssociateUnavailableBinsToPeaks(const TwoDShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
-{
-    for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
-    {
-        for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
-        {
-            if (showerProfile[uBin][vBin].m_isAvailable)
+            if (0u != showerProfile.At(uBin, vBin).m_isAvailable)
                 continue;
 
-            ShowerPeakObject  * bestShowerPeakObject = NULL;;
+            ShowerPeakObject *bestShowerPeakObject = NULL;
             this->CalculateBestPeakUsingMetric(showerPeakObjectVector, uBin, vBin, bestShowerPeakObject);
             if (bestShowerPeakObject)
             {
-                bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin,vBin));
+                bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin, vBin));
             }
         }
     }
@@ -551,32 +654,39 @@ void LCShowerProfilePlugin::AssociateUnavailableBinsToPeaks(const TwoDShowerProf
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::AssociateBinsToPeaks(const TwoDShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
+void LCShowerProfilePlugin::AssociateBinsToPeaks(const FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
+    if (showerPeakObjectVector.empty())
+        return;
+
     for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
     {
         for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
         {
-            if (!showerProfile[uBin][vBin].m_isAvailable)
+            if (0u == showerProfile.At(uBin, vBin).m_isAvailable)
                 continue;
 
-            ShowerPeakObject  * bestShowerPeakObject = NULL;;
+            ShowerPeakObject *bestShowerPeakObject = NULL;
             this->CalculateBestPeakUsingMetric(showerPeakObjectVector, uBin, vBin, bestShowerPeakObject);
             if (bestShowerPeakObject)
             {
-                bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin,vBin));
+                bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin, vBin));
             }
         }
     }
 }
+
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 void LCShowerProfilePlugin::AssociateBinsToPeaks(const TwoDBinVector &twoDBinVector, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
-    for (TwoDBinVector::const_iterator iter = twoDBinVector.begin(), iterEnd = twoDBinVector.end(); iter !=iterEnd; ++iter)
+    if (twoDBinVector.empty() || showerPeakObjectVector.empty())
+        return;
+
+    for (TwoDBinVector::const_iterator iter = twoDBinVector.begin(), iterEnd = twoDBinVector.end(); iter != iterEnd; ++iter)
     {
         const TwoDBin twoDBin(*iter);
-        ShowerPeakObject  * bestShowerPeakObject = NULL;
+        ShowerPeakObject *bestShowerPeakObject = NULL;
         this->CalculateBestPeakUsingMetric(showerPeakObjectVector, twoDBin.first, twoDBin.second, bestShowerPeakObject);
         if (bestShowerPeakObject)
         {
@@ -589,12 +699,12 @@ void LCShowerProfilePlugin::AssociateBinsToPeaks(const TwoDBinVector &twoDBinVec
 
 void LCShowerProfilePlugin::ApplyQualityCutPeakNBin(ShowerPeakObjectVector &showerPeakObjectVector, TwoDBinVector &twoDBinVector) const
 {
-    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter !=iterEnd; ++iter)
+    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter != iterEnd; ++iter)
     {
         ShowerPeakObject &showerPeakObject(*iter);
         if (!this->PassQualityCutPeakNBin(showerPeakObject))
         {
-            twoDBinVector.insert (twoDBinVector.end(), showerPeakObject.m_associatedBins.begin(), showerPeakObject.m_associatedBins.end());
+            twoDBinVector.insert(twoDBinVector.end(), showerPeakObject.m_associatedBins.begin(), showerPeakObject.m_associatedBins.end());
             showerPeakObject.m_isAvailable = false;
         }
     }
@@ -611,16 +721,16 @@ bool LCShowerProfilePlugin::PassQualityCutPeakNBin(const ShowerPeakObject &showe
 
 void LCShowerProfilePlugin::MarkPeaksCloseToTracks(const TwoDBinVector &trackProjectionVector, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
-    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter !=iterEnd; ++iter)
+    const float minTrackToPeakCut2(m_transProfileMinTrackToPeakCut * m_transProfileMinTrackToPeakCut);
+    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter != iterEnd; ++iter)
     {
         ShowerPeakObject &showerPeakObject(*iter);
         if (!showerPeakObject.m_isAvailable)
             continue;
 
-        const float minTrackToPeakCut2(m_transProfileMinTrackToPeakCut * m_transProfileMinTrackToPeakCut);
-        for (TwoDBinVector::const_iterator tIter = trackProjectionVector.begin(), tIterEnd = trackProjectionVector.end(); tIter!= tIterEnd; ++tIter )
+        for (TwoDBinVector::const_iterator tIter = trackProjectionVector.begin(), tIterEnd = trackProjectionVector.end(); tIter != tIterEnd; ++tIter)
         {
-            const TwoDBin  &trackTwoDBin(*tIter);
+            const TwoDBin &trackTwoDBin(*tIter);
             const int uBinDistance(showerPeakObject.GetPeakUBin() - trackTwoDBin.first);
             const int vBinDistance(showerPeakObject.GetPeakVBin() - trackTwoDBin.second);
             const int distance2(uBinDistance * uBinDistance + vBinDistance * vBinDistance);
@@ -637,15 +747,15 @@ void LCShowerProfilePlugin::MarkPeaksCloseToTracks(const TwoDBinVector &trackPro
 
 void LCShowerProfilePlugin::MatchPeaksInTwoSlices(const ShowerPeakObjectVector &showerPeakObjectVectorFirst, ShowerPeakObjectVector &showerPeakObjectVectorNext) const
 {
-    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVectorNext.begin(), iterEnd = showerPeakObjectVectorNext.end(); iter !=iterEnd; ++iter)
+    const float minDisTrackMatch2(m_transProfileMinDisTrackMatch * m_transProfileMinDisTrackMatch);
+    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVectorNext.begin(), iterEnd = showerPeakObjectVectorNext.end(); iter != iterEnd; ++iter)
     {
         ShowerPeakObject &showerPeakObjectNext(*iter);
         if (!showerPeakObjectNext.m_isAvailable || !showerPeakObjectNext.m_isPhotonCandidate)
             continue;
 
         showerPeakObjectNext.m_isPhotonCandidate = false;
-        const float minDisTrackMatch2(m_transProfileMinDisTrackMatch * m_transProfileMinDisTrackMatch);
-        for (ShowerPeakObjectVector::const_iterator jIter = showerPeakObjectVectorFirst.begin(), jIterEnd = showerPeakObjectVectorFirst.end(); jIter !=jIterEnd; ++jIter)
+        for (ShowerPeakObjectVector::const_iterator jIter = showerPeakObjectVectorFirst.begin(), jIterEnd = showerPeakObjectVectorFirst.end(); jIter != jIterEnd; ++jIter)
         {
             const ShowerPeakObject &showerPeakObjectFirst(*jIter);
             if (!showerPeakObjectFirst.m_isAvailable || !showerPeakObjectFirst.m_isPhotonCandidate)
@@ -654,7 +764,9 @@ void LCShowerProfilePlugin::MatchPeaksInTwoSlices(const ShowerPeakObjectVector &
             const int uBinDistance(showerPeakObjectFirst.GetPeakUBin() - showerPeakObjectNext.GetPeakUBin());
             const int vBinDistance(showerPeakObjectFirst.GetPeakVBin() - showerPeakObjectNext.GetPeakVBin());
             const int distance2(uBinDistance * uBinDistance + vBinDistance * vBinDistance);
-            if (distance2 < minDisTrackMatch2 && (showerPeakObjectNext.GetPeakEnergy() > showerPeakObjectFirst.GetPeakEnergy() || showerPeakObjectNext.GetPeakEnergy() == showerPeakObjectFirst.GetPeakEnergy()) )
+            if ((distance2 < minDisTrackMatch2) &&
+                ((showerPeakObjectNext.GetPeakEnergy() > showerPeakObjectFirst.GetPeakEnergy()) ||
+                 (showerPeakObjectNext.GetPeakEnergy() == showerPeakObjectFirst.GetPeakEnergy())))
             {
                 showerPeakObjectNext.m_isPhotonCandidate = true;
                 break;
@@ -665,14 +777,14 @@ void LCShowerProfilePlugin::MatchPeaksInTwoSlices(const ShowerPeakObjectVector &
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::ProcessShowerProfile(TwoDShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
+void LCShowerProfilePlugin::ProcessShowerProfile(FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
     this->MaskLowHeightRegions(showerProfile);
     this->FindRawPeaksInTwoDShowerProfile(showerProfile, showerPeakObjectVector);
     this->AssociateBinsToPeaks(showerProfile, showerPeakObjectVector);
-    TwoDBinVector twoDBinVector;
-    this->ApplyQualityCutPeakNBin(showerPeakObjectVector, twoDBinVector);
-    this->AssociateBinsToPeaks(twoDBinVector, showerPeakObjectVector);
+    m_discardedBins.clear();
+    this->ApplyQualityCutPeakNBin(showerPeakObjectVector, m_discardedBins);
+    this->AssociateBinsToPeaks(m_discardedBins, showerPeakObjectVector);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -711,7 +823,7 @@ void LCShowerProfilePlugin::FindBoundaryBins(const int uBin, const int vBin, con
         vEdgeBin = vEdgeHigh;
         uEdgeBin = std::max(std::min(uCentralBin + static_cast<int>((vEdgeHigh - vCentralBin) / std::tan(theta)), uEdgeLow), uEdgeHigh);
     }
-    else if (theta >= 3 *quarterPi && theta < 3 * -quarterPi)
+    else if (theta >= 3 * quarterPi && theta < 3 * -quarterPi)
     {
         uEdgeBin = uEdgeLow;
         vEdgeBin = std::max(std::min(vCentralBin + static_cast<int>((uCentralBin - uEdgeLow) * std::tan(theta)), vEdgeLow), vEdgeHigh);
@@ -725,22 +837,24 @@ void LCShowerProfilePlugin::FindBoundaryBins(const int uBin, const int vBin, con
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void LCShowerProfilePlugin::ConvertBinsToShowerLists(const TwoDShowerProfile &showerProfile, const ShowerPeakObjectVector &showerPeakObjectVector,
-   ShowerPeakList &showerPeakListPhoton, ShowerPeakList &showerPeakListNonPhoton, const bool inclusiveMode) const
+void LCShowerProfilePlugin::ConvertBinsToShowerLists(const FlatShowerProfile &showerProfile, const ShowerPeakObjectVector &showerPeakObjectVector,
+    ShowerPeakList &showerPeakListPhoton, ShowerPeakList &showerPeakListNonPhoton, const bool inclusiveMode) const
 {
-    for (ShowerPeakObjectVector::const_iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter !=iterEnd; ++iter)
+    const ArenaHitNode *const arena(showerProfile.m_hitArena.data());
+
+    for (ShowerPeakObjectVector::const_iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter != iterEnd; ++iter)
     {
-        const ShowerPeakObject  &showerPeakObject(*iter);
+        const ShowerPeakObject &showerPeakObject(*iter);
         if (!showerPeakObject.m_isAvailable)
             continue;
 
         float peakTotalEnergy(0.f), uBar(0.f), vBar(0.f), uuBar(0.f), vvBar(0.f);
         CaloHitList caloHitList;
-        for (TwoDBinVector::const_iterator bIter = showerPeakObject.m_associatedBins.begin(), bIterEnd = showerPeakObject.m_associatedBins.end(); bIter!= bIterEnd; ++bIter )
+        for (TwoDBinVector::const_iterator bIter = showerPeakObject.m_associatedBins.begin(), bIterEnd = showerPeakObject.m_associatedBins.end(); bIter != bIterEnd; ++bIter)
         {
-            const TwoDBin  &twoDBin(*bIter);
-            const ShowerProfileEntry &showerProfileEntry(showerProfile[twoDBin.first][twoDBin.second]);
-            const float energy(showerProfileEntry.m_energy);
+            const TwoDBin &twoDBin(*bIter);
+            const FlatBinEntry &entry(showerProfile.At(twoDBin.first, twoDBin.second));
+            const float energy(entry.m_energy);
             peakTotalEnergy += energy;
             const float uBinDifference(twoDBin.first - showerPeakObject.GetPeakUBin());
             const float vBinDifference(twoDBin.second - showerPeakObject.GetPeakVBin());
@@ -748,11 +862,17 @@ void LCShowerProfilePlugin::ConvertBinsToShowerLists(const TwoDShowerProfile &sh
             vBar += vBinDifference * energy;
             uuBar += uBinDifference * uBinDifference * energy;
             vvBar += vBinDifference * vBinDifference * energy;
-            caloHitList.insert(caloHitList.end(), showerProfileEntry.m_caloHitList.begin(), showerProfileEntry.m_caloHitList.end());
+
+            for (int32_t nodeIdx = entry.m_headIdx; nodeIdx >= 0; nodeIdx = arena[nodeIdx].next)
+                caloHitList.push_back(arena[nodeIdx].pCaloHit);
 
             if (inclusiveMode)
-                caloHitList.insert(caloHitList.end(), showerProfileEntry.m_unusedCaloHitList.begin(), showerProfileEntry.m_unusedCaloHitList.end());
+            {
+                for (int32_t nodeIdx = entry.m_unusedHeadIdx; nodeIdx >= 0; nodeIdx = arena[nodeIdx].next)
+                    caloHitList.push_back(arena[nodeIdx].pCaloHit);
+            }
         }
+
         if (peakTotalEnergy < std::numeric_limits<float>::epsilon())
             throw StatusCodeException(STATUS_CODE_FAILURE);
 
@@ -763,9 +883,9 @@ void LCShowerProfilePlugin::ConvertBinsToShowerLists(const TwoDShowerProfile &sh
         const float meanSquareDeviation(uuBar + vvBar - uBar * uBar - vBar * vBar);
         const float peakRms((meanSquareDeviation > 0.f) ? std::sqrt(meanSquareDeviation) : std::numeric_limits<float>::max());
 
-        const float meanSquareDeviationU(uuBar  - uBar * uBar );
+        const float meanSquareDeviationU(uuBar - uBar * uBar);
         const float peakRmsU((meanSquareDeviationU > 0.f) ? std::sqrt(meanSquareDeviationU) : std::numeric_limits<float>::max());
-        const float meanSquareDeviationV(vvBar  - vBar * vBar );
+        const float meanSquareDeviationV(vvBar - vBar * vBar);
         const float peakRmsV((meanSquareDeviationV > 0.f) ? std::sqrt(meanSquareDeviationV) : std::numeric_limits<float>::max());
         const float rmsRatio(peakRmsU > peakRmsV ? peakRmsU / peakRmsV : peakRmsV / peakRmsU);
 
@@ -782,35 +902,44 @@ void LCShowerProfilePlugin::ConvertBinsToShowerLists(const TwoDShowerProfile &sh
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool LCShowerProfilePlugin::IsPeak(TwoDShowerProfile &showerProfile, const int uBin, const int vBin ) const
+bool LCShowerProfilePlugin::IsPeak(FlatShowerProfile &showerProfile, const int uBin, const int vBin) const
 {
-    return ( (uBin<=1 || uBin >= m_transProfileNBins-2 || vBin<= 1 || vBin >= m_transProfileNBins-2) ? this->Check8NeighbourFull(showerProfile,uBin,vBin) :
-        this->Check8NeighbourFast(showerProfile,uBin,vBin) );
+    return ((uBin <= 1 || uBin >= m_transProfileNBins - 2 || vBin <= 1 || vBin >= m_transProfileNBins - 2) ?
+        this->Check8NeighbourFull(showerProfile, uBin, vBin) :
+        this->Check8NeighbourFast(showerProfile, uBin, vBin));
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool LCShowerProfilePlugin::Check8NeighbourFull(TwoDShowerProfile &showerProfile, const int uBin, const int vBin) const
+bool LCShowerProfilePlugin::Check8NeighbourFull(FlatShowerProfile &showerProfile, const int uBin, const int vBin) const
 {
+    FlatBinEntry &center(showerProfile.At(uBin, vBin));
+    const float centerEnergy(center.m_energy);
+
     for (int uBinStart = uBin - 1, uBinEnd = uBin + 1; uBinStart <= uBinEnd; ++uBinStart)
     {
+        if ((uBinStart < 0) || (uBinStart > m_transProfileNBins - 1))
+            continue;
+
         for (int vBinStart = vBin - 1, vBinEnd = vBin + 1; vBinStart <= vBinEnd; ++vBinStart)
         {
-            if (uBinStart == uBin && vBinStart == vBin)
+            if ((uBinStart == uBin) && (vBinStart == vBin))
                 continue;
-            if (uBinStart < 0 || uBinStart > m_transProfileNBins - 1 || vBinStart < 0 || vBinStart > m_transProfileNBins - 1)
-                continue;
-            if (!showerProfile[uBinStart][vBinStart].m_isAvailable)
+            if ((vBinStart < 0) || (vBinStart > m_transProfileNBins - 1))
                 continue;
 
-            if (showerProfile[uBinStart][vBinStart].m_energy >showerProfile[uBin][vBin].m_energy)
+            FlatBinEntry &nb(showerProfile.At(uBinStart, vBinStart));
+            if (0u == nb.m_isAvailable)
+                continue;
+
+            if (nb.m_energy > centerEnergy)
             {
-                showerProfile[uBin][vBin].m_potentialPeak = false;
+                center.m_potentialPeak = 0u;
                 return false;
             }
             else
             {
-                showerProfile[uBinStart][vBinStart].m_potentialPeak = false;
+                nb.m_potentialPeak = 0u;
             }
         }
     }
@@ -819,25 +948,30 @@ bool LCShowerProfilePlugin::Check8NeighbourFull(TwoDShowerProfile &showerProfile
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool LCShowerProfilePlugin::Check8NeighbourFast(TwoDShowerProfile &showerProfile, const int uBin, const int vBin) const
+bool LCShowerProfilePlugin::Check8NeighbourFast(FlatShowerProfile &showerProfile, const int uBin, const int vBin) const
 {
+    FlatBinEntry &center(showerProfile.At(uBin, vBin));
+    const float centerEnergy(center.m_energy);
+
     for (int uBinStart = uBin - 1, uBinEnd = uBin + 1; uBinStart <= uBinEnd; ++uBinStart)
     {
         for (int vBinStart = vBin - 1, vBinEnd = vBin + 1; vBinStart <= vBinEnd; ++vBinStart)
         {
-            if (uBinStart == uBin && vBinStart == vBin)
-                continue;
-            if (!showerProfile[uBinStart][vBinStart].m_isAvailable)
+            if ((uBinStart == uBin) && (vBinStart == vBin))
                 continue;
 
-            if (showerProfile[uBinStart][vBinStart].m_energy >showerProfile[uBin][vBin].m_energy)
+            FlatBinEntry &nb(showerProfile.At(uBinStart, vBinStart));
+            if (0u == nb.m_isAvailable)
+                continue;
+
+            if (nb.m_energy > centerEnergy)
             {
-                showerProfile[uBin][vBin].m_potentialPeak = false;
+                center.m_potentialPeak = 0u;
                 return false;
             }
             else
             {
-                showerProfile[uBinStart][vBinStart].m_potentialPeak = false;
+                nb.m_potentialPeak = 0u;
             }
         }
     }
@@ -846,14 +980,14 @@ bool LCShowerProfilePlugin::Check8NeighbourFast(TwoDShowerProfile &showerProfile
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-float LCShowerProfilePlugin::CalculatePeakFindingMetric(const float distance, const float energy) const
+float LCShowerProfilePlugin::CalculatePeakFindingMetric(const float distance, const float energy, const float sqrtEnergy) const
 {
     if (energy < std::numeric_limits<float>::epsilon())
         throw StatusCodeException(STATUS_CODE_FAILURE);
     switch (m_transProfilePeakFindingMetric)
     {
         case 0:
-            return distance / std::sqrt(energy);
+            return distance / sqrtEnergy;
         case 1:
             return distance;
         case 2:
@@ -869,23 +1003,29 @@ float LCShowerProfilePlugin::CalculatePeakFindingMetric(const float distance, co
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 void LCShowerProfilePlugin::CalculateBestPeakUsingMetric(ShowerPeakObjectVector &showerPeakObjectVector, const int uBin, const int vBin,
-    ShowerPeakObject  *&bestShowerPeakObject) const
+    ShowerPeakObject *&bestShowerPeakObject) const
 {
     float minMetric(std::numeric_limits<float>::max());
-    for (ShowerPeakObjectVector::iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter !=iterEnd; ++iter)
+    ShowerPeakObject *const peaks(showerPeakObjectVector.data());
+    const size_t nPeaks(showerPeakObjectVector.size());
+
+    for (size_t i = 0; i < nPeaks; ++i)
     {
-        ShowerPeakObject  *const showerPeakObject(&*iter);
+        ShowerPeakObject *const showerPeakObject(&peaks[i]);
         if (!showerPeakObject->m_isAvailable)
             continue;
 
-        if (uBin == showerPeakObject->GetPeakUBin() && vBin == showerPeakObject->GetPeakVBin())
+        const int du(uBin - showerPeakObject->GetPeakUBin());
+        const int dv(vBin - showerPeakObject->GetPeakVBin());
+        if ((0 == du) && (0 == dv))
         {
-            // the candidate is a peak; Ignore it
             bestShowerPeakObject = NULL;
             return;
         }
-        const int distance2((uBin-showerPeakObject->GetPeakUBin())*(uBin-showerPeakObject->GetPeakUBin()) + (vBin-showerPeakObject->GetPeakVBin())*(vBin-showerPeakObject->GetPeakVBin()));
-        const float metric(this->CalculatePeakFindingMetric(std::sqrt(static_cast<float>(distance2)), showerPeakObject->GetPeakEnergy()));
+
+        const int distance2(du * du + dv * dv);
+        const float dist((distance2 <= 3200) ? m_sqrtDist2Table[distance2] : std::sqrt(static_cast<float>(distance2)));
+        const float metric(this->CalculatePeakFindingMetric(dist, showerPeakObject->GetPeakEnergy(), showerPeakObject->GetSqrtPeakEnergy()));
         if (metric < minMetric)
         {
             minMetric = metric;
@@ -898,9 +1038,9 @@ void LCShowerProfilePlugin::CalculateBestPeakUsingMetric(ShowerPeakObjectVector 
 
 bool LCShowerProfilePlugin::HasPhotonCandidate(const ShowerPeakObjectVector &showerPeakObjectVector) const
 {
-    for (ShowerPeakObjectVector::const_iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter !=iterEnd; ++iter)
+    for (ShowerPeakObjectVector::const_iterator iter = showerPeakObjectVector.begin(), iterEnd = showerPeakObjectVector.end(); iter != iterEnd; ++iter)
     {
-        const ShowerPeakObject  &showerPeakObject(*iter);
+        const ShowerPeakObject &showerPeakObject(*iter);
         if (showerPeakObject.m_isAvailable && showerPeakObject.m_isPhotonCandidate)
         {
             return true;
@@ -927,22 +1067,22 @@ StatusCode LCShowerProfilePlugin::ReadSettings(const TiXmlHandle xmlHandle)
         "ShowerStartNonMipLayers", m_showerStartNonMipLayers));
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
-       "LongProfileBinWidth", m_longProfileBinWidth));
+        "LongProfileBinWidth", m_longProfileBinWidth));
 
     if (m_longProfileBinWidth < std::numeric_limits<float>::epsilon())
         throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
-       "LongProfileNBins", m_longProfileNBins));
+        "LongProfileNBins", m_longProfileNBins));
 
     if (0 == m_longProfileNBins)
         throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
-       "LongProfileMinCosAngle", m_longProfileMinCosAngle));
+        "LongProfileMinCosAngle", m_longProfileMinCosAngle));
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
-       "LongProfileCriticalEnergy", m_longProfileCriticalEnergy));
+        "LongProfileCriticalEnergy", m_longProfileCriticalEnergy));
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
         "LongProfileParameter0", m_longProfileParameter0));
@@ -973,6 +1113,8 @@ StatusCode LCShowerProfilePlugin::ReadSettings(const TiXmlHandle xmlHandle)
 
     PANDORA_THROW_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle,
         "TransProfileMinDisTrackMatch", m_transProfileMinDisTrackMatch));
+
+    this->InitLongProfileTables();
 
     return STATUS_CODE_SUCCESS;
 }
