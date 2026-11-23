@@ -739,8 +739,8 @@ inline int KDTreeLinkerAlgo<DATA, DIM>::size() const
 template <typename DATA, unsigned DIM>
 inline void KDTreeLinkerAlgo<DATA, DIM>::clear()
 {
-    std::vector<KDTreeNodeInfoT<DATA, DIM> >().swap(leaves_);
-    std::vector<float>().swap(splitVals_);
+    leaves_.clear();
+    splitVals_.clear();
 }
 
 } // namespace lc_content
