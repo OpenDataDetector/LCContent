@@ -629,11 +629,15 @@ bool PhotonFragmentRemovalAlgorithm::IsPhotonLike(const Cluster *const pDaughter
     if (pDaughterCluster->PassPhotonId(this->GetPandora()))
         return true;
 
+    if ((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) > FINE) ||
+        (pDaughterCluster->GetInnerPseudoLayer() >= m_photonLikeMaxInnerLayer))
+    {
+        return false;
+    }
+
     const ClusterFitResult &clusterFitResult(pDaughterCluster->GetFitToAllHitsResult());
 
-    if ((PandoraContentApi::GetGeometry(*this)->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) <= FINE) &&
-        (pDaughterCluster->GetInnerPseudoLayer() < m_photonLikeMaxInnerLayer) &&
-        (clusterFitResult.IsFitSuccessful()) && (clusterFitResult.GetRadialDirectionCosine() > m_photonLikeMinDCosR) &&
+    if ((clusterFitResult.IsFitSuccessful()) && (clusterFitResult.GetRadialDirectionCosine() > m_photonLikeMinDCosR) &&
         (pDaughterCluster->GetShowerProfileStart(this->GetPandora()) < m_photonLikeMaxShowerStart) &&
         (pDaughterCluster->GetShowerProfileDiscrepancy(this->GetPandora()) < m_photonLikeMaxProfileDiscrepancy))
     {

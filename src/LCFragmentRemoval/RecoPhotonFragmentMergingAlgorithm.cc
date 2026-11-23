@@ -10,6 +10,12 @@
 
 #include "LCFragmentRemoval/RecoPhotonFragmentMergingAlgorithm.h"
 
+#include <algorithm>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 using namespace pandora;
 
 namespace lc_content
@@ -110,6 +116,151 @@ StatusCode RecoPhotonFragmentMergingAlgorithm::DeleteClusters(const ClusterVecto
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->DeleteClusters(unusedClusterVec, false));
 
     return STATUS_CODE_SUCCESS;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+float RecoPhotonFragmentMergingAlgorithm::GetMaxHitSeparationCut(const bool isPhotonPhoton, const Parameters &parameters) const
+{
+    if (isPhotonPhoton)
+    {
+        if (parameters.m_energyOfCandidateCluster < m_lowEnergyOfCandidateClusterThreshold)
+        {
+            if (this->IsAbsoluteLowEnergyPhotonFragment(parameters))
+                return 0.f;
+
+            float cut(0.f);
+            if ((parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation) &&
+                (parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonPhotonThresholdLow3) &&
+                (parameters.m_nCaloHitsCandidate < m_nCaloHitsCandidatePhotonPhotonThresholdLow3))
+            {
+                cut = std::max(cut, m_hitSeparationPhotonPhotonThresholdLow3);
+            }
+
+            if ((parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation) &&
+                (parameters.m_centroidSeparation < m_centroidSeparationPhotonPhotonThresholdLow4) &&
+                (parameters.m_nCaloHitsCandidate < m_nCaloHitsCandidatePhotonPhotonThresholdLow4))
+            {
+                cut = std::max(cut, m_hitSeparationPhotonPhotonThresholdLow4);
+            }
+
+            return cut;
+        }
+
+        return 0.f;
+    }
+    else
+    {
+        if (parameters.m_energyOfCandidateCluster < m_lowEnergyOfCandidateClusterThreshold)
+        {
+            float cut(0.f);
+            if ((parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation) &&
+                (parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonNeutralThresholdLow2) &&
+                (parameters.m_nCaloHitsCandidate < m_nCaloHitsCandidatePhotonNeutralThresholdLow2))
+            {
+                cut = std::max(cut, m_hitSeparationPhotonNeutralThresholdLow2);
+            }
+
+            if ((parameters.m_energyOfCandidateCluster > 0.f) &&
+                (parameters.m_energyOfMainCluster > 0.f) &&
+                ((parameters.m_energyOfCandidateCluster / parameters.m_energyOfMainCluster) < m_energyRatioCandidateToMainNeutralThresholdLow3) &&
+                (parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonNeutralThresholdLow3) &&
+                (parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation))
+            {
+                cut = std::max(cut, m_hitSeparationPhotonNeutralThresholdLow3);
+            }
+
+            return cut;
+        }
+        else
+        {
+            if ((parameters.m_energyOfCandidateCluster > 0.f) &&
+                (parameters.m_energyOfMainCluster > 0.f) &&
+                ((parameters.m_energyOfCandidateCluster / parameters.m_energyOfMainCluster) < m_energyRatioCandidateToMainNeutralThresholdHigh2) &&
+                (parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonNeutralThresholdHigh2) &&
+                (parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation))
+            {
+                return std::max(0.f, m_hitSeparationPhotonNeutralThresholdHigh2);
+            }
+
+            return 0.f;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+bool RecoPhotonFragmentMergingAlgorithm::EvaluateMergingWithoutPeaks(const bool isPhotonPhoton, const Parameters &parameters,
+    const float maxPossiblePeakEnergySum, bool &mergeDecision) const
+{
+    const float totalClusterEnergy(parameters.m_energyOfCandidateCluster + parameters.m_energyOfMainCluster);
+    const float maxMainPeakBound((maxPossiblePeakEnergySum * 1.0005f) + 1.e-5f);
+
+    if (isPhotonPhoton)
+    {
+        if (parameters.m_energyOfCandidateCluster < m_lowEnergyOfCandidateClusterThreshold)
+        {
+            if (this->IsAbsoluteLowEnergyPhotonFragment(parameters) ||
+                this->IsSmallPhotonFragment1(parameters) ||
+                this->IsSmallPhotonFragment2(parameters))
+            {
+                mergeDecision = true;
+                return true;
+            }
+        }
+
+        if (!(parameters.m_energyOfCandidateCluster > 0.f) ||
+            !(parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation) ||
+            !(parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonPhotonThresholdLow1) ||
+            !((maxMainPeakBound / totalClusterEnergy) > m_minRatioTotalShowerPeakEnergyToTotalEnergyThreshold))
+        {
+            mergeDecision = false;
+            return true;
+        }
+
+        return false;
+    }
+    else
+    {
+        if (parameters.m_energyOfCandidateCluster < m_lowEnergyOfCandidateClusterThreshold)
+        {
+            if (this->IsSmallNeutralFragment(parameters) ||
+                this->IsRelativeLowEnergyNeutralFragment(parameters))
+            {
+                mergeDecision = true;
+                return true;
+            }
+
+            if (!(parameters.m_energyOfCandidateCluster > 0.f) ||
+                !(parameters.m_weightedLayerSeparation > m_minWeightedLayerSeparation) ||
+                !(parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonNeutralThresholdLow1) ||
+                !((maxMainPeakBound / totalClusterEnergy) > m_minRatioTotalShowerPeakEnergyToTotalEnergyThreshold))
+            {
+                mergeDecision = false;
+                return true;
+            }
+
+            return false;
+        }
+        else
+        {
+            if (this->IsHighEnergyRelativeLowEnergyNeutralFragment(parameters))
+            {
+                mergeDecision = true;
+                return true;
+            }
+
+            if (!(parameters.m_energyOfCandidateCluster > 0.f) ||
+                !(parameters.m_weightedLayerSeparation < m_weightedLayerSeparationPhotonNeutralThresholdLow1) ||
+                !((maxMainPeakBound / totalClusterEnergy) > m_minRatioTotalShowerPeakEnergyToTotalEnergyThreshold))
+            {
+                mergeDecision = false;
+                return true;
+            }
+
+            return false;
+        }
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------

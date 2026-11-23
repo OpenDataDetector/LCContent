@@ -9,11 +9,22 @@
 #include "Pandora/AlgorithmHeaders.h"
 
 #include "LCHelpers/ClusterHelper.h"
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/FragmentRemovalHelper.h"
 #include "LCHelpers/ReclusterHelper.h"
 #include "LCHelpers/SortingHelper.h"
 
 #include "LCReclustering/TrackDrivenMergingAlg.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 using namespace pandora;
 
@@ -46,9 +57,132 @@ StatusCode TrackDrivenMergingAlg::Run()
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
+    const Pandora &pandora(this->GetPandora());
     const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
+    const float absChiToAttempt(std::fabs(m_chiToAttemptMerging));
+    const float eps(std::numeric_limits<float>::epsilon());
 
     const unsigned int nClusters(clusterVector.size());
+
+    bool daughtersBuilt(false);
+    std::vector<const Cluster *> dClusters;
+    std::vector<unsigned int> dOrigIdx;
+    std::vector<uint8_t> dAlive;
+    std::vector<float> dTrackCompE;
+    std::vector<unsigned int> dInnerLayer;
+    std::vector<unsigned int> dNHits;
+    std::vector<unsigned int> dHitOffset;
+    std::vector<unsigned int> dActualHits;
+    std::vector<float> dCx, dCy, dCz, dRad;
+    std::vector<float> allHx, allHy, allHz;
+    std::vector<int> origToDIdx;
+
+    auto ensureDaughtersBuilt = [&]()
+    {
+        if (daughtersBuilt)
+            return;
+
+        daughtersBuilt = true;
+        origToDIdx.assign(nClusters, -1);
+        dClusters.reserve(nClusters);
+        dOrigIdx.reserve(nClusters);
+        dAlive.reserve(nClusters);
+        dTrackCompE.reserve(nClusters);
+        dInnerLayer.reserve(nClusters);
+        dNHits.reserve(nClusters);
+        dHitOffset.reserve(nClusters);
+        dActualHits.reserve(nClusters);
+        dCx.reserve(nClusters);
+        dCy.reserve(nClusters);
+        dCz.reserve(nClusters);
+        dRad.reserve(nClusters);
+
+        std::size_t totalTracklessHits(0U);
+        for (unsigned int j = 0U; j < nClusters; ++j)
+        {
+            const Cluster *const pClu(clusterVector[j]);
+            if ((NULL != pClu) && pClu->GetAssociatedTrackList().empty())
+                totalTracklessHits += pClu->GetNCaloHits();
+        }
+        allHx.reserve(totalTracklessHits);
+        allHy.reserve(totalTracklessHits);
+        allHz.reserve(totalTracklessHits);
+
+        for (unsigned int j = 0U; j < nClusters; ++j)
+        {
+            const Cluster *const pClu(clusterVector[j]);
+            if ((NULL == pClu) || !pClu->GetAssociatedTrackList().empty())
+                continue;
+
+            const int dIdx(static_cast<int>(dClusters.size()));
+            origToDIdx[j] = dIdx;
+            dClusters.push_back(pClu);
+            dOrigIdx.push_back(j);
+            dAlive.push_back(1U);
+            dTrackCompE.push_back(pClu->GetTrackComparisonEnergy(pandora));
+            const unsigned int nCaloHits(pClu->GetNCaloHits());
+            dNHits.push_back(nCaloHits);
+            dInnerLayer.push_back((nCaloHits > 0U) ? pClu->GetInnerPseudoLayer() : 0U);
+
+            const unsigned int startOff(static_cast<unsigned int>(allHx.size()));
+            dHitOffset.push_back(startOff);
+
+            float sumX(0.f), sumY(0.f), sumZ(0.f);
+            unsigned int actHits(0U);
+            const OrderedCaloHitList &ohl(pClu->GetOrderedCaloHitList());
+            for (OrderedCaloHitList::const_iterator itL = ohl.begin(), itLEnd = ohl.end(); itL != itLEnd; ++itL)
+            {
+                const CaloHitList *const pHitList(itL->second);
+                if ((NULL == pHitList) || pHitList->empty())
+                    continue;
+
+                for (CaloHitList::const_iterator itH = pHitList->begin(), itHEnd = pHitList->end(); itH != itHEnd; ++itH)
+                {
+                    const CartesianVector &pos((*itH)->GetPositionVector());
+                    const float hx(pos.GetX()), hy(pos.GetY()), hz(pos.GetZ());
+                    allHx.push_back(hx);
+                    allHy.push_back(hy);
+                    allHz.push_back(hz);
+                    sumX += hx;
+                    sumY += hy;
+                    sumZ += hz;
+                    ++actHits;
+                }
+            }
+            dActualHits.push_back(actHits);
+
+            if (0U == actHits)
+            {
+                dCx.push_back(0.f);
+                dCy.push_back(0.f);
+                dCz.push_back(0.f);
+                dRad.push_back(0.f);
+            }
+            else
+            {
+                const float cx(sumX / actHits);
+                const float cy(sumY / actHits);
+                const float cz(sumZ / actHits);
+                float maxDistSq(0.f);
+                const float *const hxPtr(&allHx[startOff]);
+                const float *const hyPtr(&allHy[startOff]);
+                const float *const hzPtr(&allHz[startOff]);
+                for (unsigned int k = 0U; k < actHits; ++k)
+                {
+                    const float dx(cx - hxPtr[k]);
+                    const float dy(cy - hyPtr[k]);
+                    const float dz(cz - hzPtr[k]);
+                    const float d2(((dx * dx) + (dy * dy)) + (dz * dz));
+                    if (d2 > maxDistSq)
+                        maxDistSq = d2;
+                }
+                dCx.push_back(cx);
+                dCy.push_back(cy);
+                dCz.push_back(cz);
+                dRad.push_back(std::sqrt(maxDistSq));
+            }
+        }
+    };
 
     for (unsigned int i = 0; i < nClusters; ++i)
     {
@@ -71,11 +205,11 @@ StatusCode TrackDrivenMergingAlg::Run()
             trackEnergySum += (*trackIter)->GetEnergyAtDca();
         }
 
-        if ((trackEnergySum < std::numeric_limits<float>::epsilon()) || (hadronicEnergyResolution < std::numeric_limits<float>::epsilon()))
+        if ((trackEnergySum < eps) || (hadronicEnergyResolution < eps))
             return STATUS_CODE_FAILURE;
 
         const float sigmaTrackEnergy(hadronicEnergyResolution * trackEnergySum / std::sqrt(trackEnergySum));
-        const float parentClusterEnergy(pParentCluster->GetTrackComparisonEnergy(this->GetPandora()));
+        const float parentClusterEnergy(pParentCluster->GetTrackComparisonEnergy(pandora));
 
         const float originalChi((parentClusterEnergy - trackEnergySum) / sigmaTrackEnergy);
 
@@ -85,51 +219,133 @@ StatusCode TrackDrivenMergingAlg::Run()
         if (ClusterHelper::IsClusterLeavingDetector(pParentCluster))
             continue;
 
+        ensureDaughtersBuilt();
+        const std::size_t nD(dClusters.size());
+        if (0U == nD)
+            continue;
+
+        const Track *const pFirstTrack(*(parentTrackList.begin()));
+        const CartesianVector &coneApex(pFirstTrack->GetTrackStateAtCalorimeter().GetPosition());
+        const CartesianVector coneDirection(pFirstTrack->GetTrackStateAtCalorimeter().GetMomentum().GetUnitVector());
+        const float apexX(coneApex.GetX()), apexY(coneApex.GetY()), apexZ(coneApex.GetZ());
+        const float dirX(coneDirection.GetX()), dirY(coneDirection.GetY()), dirZ(coneDirection.GetZ());
+
         // Examine pairs of clusters to evaluate merging suitability.
         float highestConeFraction(0.);
         const Cluster *pBestDaughterCluster(NULL);
 
         const unsigned int MAX_INDEX(std::numeric_limits<unsigned int>::max());
         unsigned int bestDaughterClusterIndex(MAX_INDEX);
+        int bestDaughterSoAIdx(-1);
 
         ClusterConeFractionList clusterConeFractionList;
         const unsigned int parentOuterLayer(pParentCluster->GetOuterPseudoLayer());
 
-        for (unsigned int j = 0; j < nClusters; ++j)
+        const float *const allHxPtr = allHx.empty() ? nullptr : &allHx[0];
+        const float *const allHyPtr = allHy.empty() ? nullptr : &allHy[0];
+        const float *const allHzPtr = allHz.empty() ? nullptr : &allHz[0];
+
+        for (std::size_t d = 0U; d < nD; ++d)
         {
-            const Cluster *const pDaughterCluster = clusterVector[j];
-
-            // Check to see if cluster has already been changed
-            if ((NULL == pDaughterCluster) || (pParentCluster == pDaughterCluster))
+            if (!dAlive[d])
                 continue;
 
-            if (!pDaughterCluster->GetAssociatedTrackList().empty())
+            const Cluster *const pDaughterCluster(dClusters[d]);
+            if (pParentCluster == pDaughterCluster)
                 continue;
 
-            const float newChi((parentClusterEnergy + pDaughterCluster->GetTrackComparisonEnergy(this->GetPandora()) - trackEnergySum) / sigmaTrackEnergy);
+            const float newChi((parentClusterEnergy + dTrackCompE[d] - trackEnergySum) / sigmaTrackEnergy);
+            const float absNewChi(std::fabs(newChi));
 
-            if (std::fabs(newChi) > m_coarseDaughterChiCut)
+            if (absNewChi > m_coarseDaughterChiCut)
                 continue;
 
-            // Identify best daughter candidate: that with highest cone fraction
-            const float coneFraction(FragmentRemovalHelper::GetFractionOfHitsInCone(this->GetPandora(), pDaughterCluster, pParentCluster, m_coneCosineHalfAngle));
+            const bool canBeSingle(absNewChi < absChiToAttempt);
+            const unsigned int daughterInnerLayer(dInnerLayer[d]);
+            const bool canBeMultiple((daughterInnerLayer < parentOuterLayer) || ((daughterInnerLayer - parentOuterLayer) < m_maxLayerSeparationMultiple));
 
-            if ((std::fabs(newChi) < std::fabs(m_chiToAttemptMerging)) && (coneFraction > highestConeFraction))
+            if (!canBeSingle && !canBeMultiple)
+                continue;
+
+            const float singleThresh(std::max(highestConeFraction, m_minConeFractionSingle));
+            const float reqFrac((canBeSingle && canBeMultiple) ?
+                std::min(singleThresh, m_minConeFractionMultiple) :
+                (canBeSingle ? singleThresh : m_minConeFractionMultiple));
+
+            const unsigned int nCaloHitsD(dNHits[d]);
+            const unsigned int actHitsD(dActualHits[d]);
+            float coneFraction(0.f);
+
+            if ((0U != nCaloHitsD) && (0U != actHitsD))
+            {
+                if (reqFrac >= 1.f)
+                    continue;
+
+                if (!FastClusterGeom::DoesConePossiblyIntersectSphere(apexX, apexY, apexZ, dirX, dirY, dirZ,
+                        m_coneCosineHalfAngle, dCx[d], dCy[d], dCz[d], dRad[d]))
+                {
+                    if (reqFrac >= 0.f)
+                        continue;
+                    coneFraction = 0.f;
+                }
+                else
+                {
+                    unsigned int minHitsFloor(0U);
+                    if (reqFrac > 0.f)
+                    {
+                        const float rawNeed(reqFrac * static_cast<float>(nCaloHitsD));
+                        minHitsFloor = (rawNeed > 1.f) ? (static_cast<unsigned int>(rawNeed) - 1U) : 0U;
+                    }
+
+                    const float *const hxPtr(allHxPtr + dHitOffset[d]);
+                    const float *const hyPtr(allHyPtr + dHitOffset[d]);
+                    const float *const hzPtr(allHzPtr + dHitOffset[d]);
+                    unsigned int nHitsInCone(0U);
+
+                    for (unsigned int k = 0U; k < actHitsD; ++k)
+                    {
+                        if ((nHitsInCone + (actHitsD - k)) <= minHitsFloor)
+                            break;
+
+                        const float dx(hxPtr[k] - apexX);
+                        const float dy(hyPtr[k] - apexY);
+                        const float dz(hzPtr[k] - apexZ);
+                        const float mag(std::sqrt(((dx * dx) + (dy * dy)) + (dz * dz)));
+
+                        if (std::fabs(mag) >= eps)
+                        {
+                            const float ux(dx / mag);
+                            const float uy(dy / mag);
+                            const float uz(dz / mag);
+                            const float cosTheta(((dirX * ux) + (dirY * uy)) + (dirZ * uz));
+                            if (cosTheta > m_coneCosineHalfAngle)
+                                ++nHitsInCone;
+                        }
+                        else if ((std::fabs(dx) < eps) && (std::fabs(dy) < eps) && (std::fabs(dz) < eps))
+                        {
+                            ++nHitsInCone;
+                        }
+                    }
+
+                    coneFraction = static_cast<float>(nHitsInCone) / static_cast<float>(nCaloHitsD);
+                }
+            }
+            else if (reqFrac >= 0.f)
+            {
+                continue;
+            }
+
+            if (canBeSingle && (coneFraction > highestConeFraction))
             {
                 highestConeFraction = coneFraction;
                 pBestDaughterCluster = pDaughterCluster;
-                bestDaughterClusterIndex = j;
+                bestDaughterClusterIndex = dOrigIdx[d];
+                bestDaughterSoAIdx = static_cast<int>(d);
             }
 
-            // Store all cone fraction values in order to consider multiple merges
-            const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-
-            if (coneFraction > m_minConeFractionMultiple)
+            if (canBeMultiple && (coneFraction > m_minConeFractionMultiple))
             {
-                if ((daughterInnerLayer < parentOuterLayer) || (daughterInnerLayer - parentOuterLayer < m_maxLayerSeparationMultiple))
-                {
-                    clusterConeFractionList.insert(ClusterConeFraction(coneFraction, pDaughterCluster, j));
-                }
+                clusterConeFractionList.insert(ClusterConeFraction(coneFraction, pDaughterCluster, dOrigIdx[d]));
             }
         }
 
@@ -137,6 +353,7 @@ StatusCode TrackDrivenMergingAlg::Run()
         if ((highestConeFraction > m_minConeFractionSingle) && (NULL != pBestDaughterCluster) && (MAX_INDEX != bestDaughterClusterIndex))
         {
             clusterVector[bestDaughterClusterIndex] = NULL;
+            dAlive[static_cast<std::size_t>(bestDaughterSoAIdx)] = 0U;
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, pBestDaughterCluster));
             continue;
         }
@@ -150,13 +367,14 @@ StatusCode TrackDrivenMergingAlg::Run()
         for (ClusterConeFractionList::const_iterator iter = clusterConeFractionList.begin(), iterEnd = clusterConeFractionList.end();
             iter != iterEnd; ++iter)
         {
-            daughterClusterEnergySum += iter->GetCluster()->GetTrackComparisonEnergy(this->GetPandora());
+            const int dIdx(origToDIdx[iter->GetClusterIndex()]);
+            daughterClusterEnergySum += dTrackCompE[static_cast<std::size_t>(dIdx)];
             const float newChi((parentClusterEnergy + daughterClusterEnergySum - trackEnergySum) / sigmaTrackEnergy);
 
-            if ((std::fabs(newChi) > std::fabs(lastChi)) || (newChi > std::fabs(m_chiToAttemptMerging)))
+            if ((std::fabs(newChi) > std::fabs(lastChi)) || (newChi > absChiToAttempt))
                 break;
 
-            if (std::fabs(newChi) < std::fabs(m_chiToAttemptMerging))
+            if (std::fabs(newChi) < absChiToAttempt)
                 performMultipleMerge = true;
 
             lastChi = newChi;
@@ -169,12 +387,11 @@ StatusCode TrackDrivenMergingAlg::Run()
         // Finally, merge parent with the selected daughter clusters
         for (ClusterConeFractionList::const_iterator iter = daughterClusters.begin(), iterEnd = daughterClusters.end(); iter != iterEnd; ++iter)
         {
-            clusterVector[iter->GetClusterIndex()] = NULL;
+            const unsigned int origIdx(iter->GetClusterIndex());
+            clusterVector[origIdx] = NULL;
+            dAlive[static_cast<std::size_t>(origToDIdx[origIdx])] = 0U;
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, iter->GetCluster()));
         }
-
-        // ATTN: haven't implemented the "dubious partial merge" present in old Pandora. This would merge daughter cluster with highest
-        // fraction above 0.75, in situation where std::fabs(newChi) > 2.5 AND (newChi > 2.5 OR magnitude of chi is increasing).
     }
 
     return STATUS_CODE_SUCCESS;

@@ -12,6 +12,9 @@
 
 #include "Plugins/ShowerProfilePlugin.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace lc_content
 {
 
@@ -89,6 +92,18 @@ protected:
     virtual pandora::StatusCode DeleteClusters(const pandora::ClusterVector &photonClusterVec, const pandora::ClusterVector &neutralClusterVec,
         const pandora::ClusterVector &unusedClusterVec) const = 0;
 
+    /**
+     *  @brief  Get tight upper bound needed for m_hitSeparation (0.f if no active clause tests m_hitSeparation)
+     */
+    virtual float GetMaxHitSeparationCut(const bool isPhotonPhoton, const Parameters &parameters) const;
+
+    /**
+     *  @brief  Attempt to evaluate merging flag without computing transverse shower peaks.
+     *          Returns true if mergeDecision is fully determined without m_energyOfMainPeak / m_energyOfCandidatePeak.
+     */
+    virtual bool EvaluateMergingWithoutPeaks(const bool isPhotonPhoton, const Parameters &parameters,
+        const float maxPossiblePeakEnergySum, bool &mergeDecision) const;
+
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
     bool            m_transProfileEcalOnly;                                                 ///< Transverse profile shower calculator uses ecal only. Can be overridden by the m_transProfileMaxLayer
@@ -149,7 +164,8 @@ private:
      * 
      *  @param  photonClusterVec the photon cluster vector
      */
-    pandora::StatusCode MergePhotonFragmentWithPhotons(pandora::ClusterVector &photonClusterVec) const;
+    pandora::StatusCode MergePhotonFragmentWithPhotons(pandora::ClusterVector &photonClusterVec,
+        std::vector<uint64_t> &photonSeq, uint64_t &nextSeq) const;
 
     /**
      *  @brief  Merge neutral fragments with photons, based on the merge flag
@@ -157,7 +173,8 @@ private:
      *  @param  photonClusterVec the photon cluster vector
      *  @param  neutralClusterVec the neutral cluster vector
      */
-    pandora::StatusCode MergeNeutralFragmentWithPhotons(pandora::ClusterVector &photonClusterVec, pandora::ClusterVector &neutralClusterVec) const;
+    pandora::StatusCode MergeNeutralFragmentWithPhotons(pandora::ClusterVector &photonClusterVec, pandora::ClusterVector &neutralClusterVec,
+        std::vector<uint64_t> &photonSeq, std::vector<uint64_t> &neutralSeq, uint64_t &nextSeq) const;
 
     /**
      *  @brief  Calculate quantities for cluster merging

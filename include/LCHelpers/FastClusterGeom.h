@@ -86,6 +86,7 @@ public:
         m_sphereCentre(0.f, 0.f, 0.f),
         m_sphereRadius(0.f),
         m_initialDir(0.f, 0.f, 0.f),
+        m_initialDirMagSq(0.f),
         m_hasInitialDir(false),
         m_coneApex(0.f, 0.f, 0.f),
         m_coneDirection(0.f, 0.f, 0.f),
@@ -96,10 +97,11 @@ public:
     /**
      *  @brief  Populate cached geometry in a single pass over GetOrderedCaloHitList()
      */
-    void Build(const pandora::Cluster *const pCluster)
+    void Build(const pandora::Cluster *const pCluster, const bool buildBvh = true)
     {
         m_pCluster = pCluster;
         m_nHits = pCluster->GetNCaloHits();
+        m_initialDirMagSq = 0.f;
         m_hasInitialDir = false;
         m_hasConeAxis = false;
 
@@ -244,7 +246,7 @@ public:
         }
         m_sphereRadius = std::sqrt(maxDistanceSquared);
 
-        if (actualHits > static_cast<unsigned int>(MIN_HITS_FOR_BVH))
+        if (buildBvh && (actualHits > static_cast<unsigned int>(MIN_HITS_FOR_BVH)))
             this->BuildBVH(actualHits);
     }
 
@@ -256,9 +258,49 @@ public:
         if (!m_hasInitialDir)
         {
             m_initialDir = m_pCluster->GetInitialDirection();
+            m_initialDirMagSq = m_initialDir.GetMagnitudeSquared();
             m_hasInitialDir = true;
         }
         return m_initialDir;
+    }
+
+    /**
+     *  @brief  Exact inline opening-angle cosine gate matching CartesianVector::GetCosOpeningAngle(rhs) < minCos bit-for-bit
+     */
+    static inline bool PassesCosOpeningAngleCut(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom, const float minCos)
+    {
+        const pandora::CartesianVector &dDir(dGeom.GetInitialDirection());
+        const pandora::CartesianVector &pDir(pGeom.GetInitialDirection());
+        const float magnitudesSquared(dGeom.m_initialDirMagSq * pGeom.m_initialDirMagSq);
+
+        if (magnitudesSquared < std::numeric_limits<float>::epsilon())
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_NOT_INITIALIZED);
+
+        if (minCos > 1.f)
+            return false;
+        if (minCos <= -1.f)
+            return true;
+
+        const float dot(dDir.GetDotProduct(pDir));
+        if (minCos > 0.f)
+        {
+            if (dot <= 0.f)
+                return false;
+            const float lhs(dot * dot);
+            const float rhs((minCos * minCos) * magnitudesSquared);
+            if (lhs < (rhs * 0.9999f))
+                return false;
+            if (lhs > (rhs * 1.0001f))
+                return true;
+        }
+
+        float cosTheta(dot / std::sqrt(magnitudesSquared));
+        if (cosTheta > 1.f)
+            cosTheta = 1.f;
+        else if (cosTheta < -1.f)
+            cosTheta = -1.f;
+
+        return !(cosTheta < minCos);
     }
 
     /**
@@ -534,6 +576,451 @@ public:
     }
 
     /**
+     *  @brief  Exact boolean check for whether distanceToClosestHit <= maxCut, stopping at first witness hit pair
+     */
+    static inline bool HasHitPairWithinMaxCut(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom,
+        const float centreSep, const float maxCut)
+    {
+        if (0U == dGeom.m_nHits)
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+
+        if ((0U == pGeom.m_actualHits) || (0U == dGeom.m_actualHits))
+            return !(std::numeric_limits<float>::max() > maxCut);
+
+        if (!(maxCut < 1.e18f))
+            return true;
+
+        if (((centreSep + dGeom.m_sphereRadius) + pGeom.m_sphereRadius) <= (maxCut * 0.9999f))
+            return true;
+
+        const float dx0(dGeom.m_lx[0] - pGeom.m_lx[0]);
+        const float dy0(dGeom.m_ly[0] - pGeom.m_ly[0]);
+        const float dz0(dGeom.m_lz[0] - pGeom.m_lz[0]);
+        const float d2First(((dx0 * dx0) + (dy0 * dy0)) + (dz0 * dz0));
+        if (!(std::sqrt(d2First) > maxCut))
+            return true;
+
+        const float cutoffSq(((maxCut * maxCut) * 1.0001f) + 1.e-3f);
+
+        if (!dGeom.m_leafNodes.empty())
+        {
+            const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
+            const std::size_t nLeaves(dGeom.m_leafNodes.size());
+            const float *const dbx(&dGeom.m_bx[0]);
+            const float *const dby(&dGeom.m_by[0]);
+            const float *const dbz(&dGeom.m_bz[0]);
+
+            for (std::size_t leafIdx = 0U; leafIdx < nLeaves; ++leafIdx)
+            {
+                const FastBVHNode &leaf(leaves[leafIdx]);
+                const float boxDistSq = BoxBoxDistSq(
+                    leaf.m_minX, leaf.m_minY, leaf.m_minZ, leaf.m_maxX, leaf.m_maxY, leaf.m_maxZ,
+                    pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+
+                if (boxDistSq >= cutoffSq)
+                    continue;
+
+                const int start(leaf.m_leftOrStart);
+                const int end(start + leaf.m_count);
+                for (int i = start; i < end; ++i)
+                {
+                    const float d2 = pGeom.NearestSquaredBounded(dbx[i], dby[i], dbz[i], cutoffSq);
+                    if ((d2 < cutoffSq) && !(std::sqrt(d2) > maxCut))
+                        return true;
+                }
+            }
+        }
+        else
+        {
+            const float *const dlx(&dGeom.m_lx[0]);
+            const float *const dly(&dGeom.m_ly[0]);
+            const float *const dlz(&dGeom.m_lz[0]);
+            const unsigned int nD(dGeom.m_actualHits);
+
+            for (unsigned int i = 0U; i < nD; ++i)
+            {
+                const float d2 = pGeom.NearestSquaredBounded(dlx[i], dly[i], dlz[i], cutoffSq);
+                if ((d2 < cutoffSq) && !(std::sqrt(d2) > maxCut))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     *  @brief  Exact boolean check for whether (distanceToClosestHit < strictCut) && !(distanceToClosestHit > maxCut),
+     *          stopping at the first witness hit pair and writing an upper-bound witness distance.
+     */
+    static inline bool HasHitPairStrictlyWithinCut(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom,
+        const float centreSep, const float strictCut, const float maxCut, float &witnessDist)
+    {
+        if (0U == dGeom.m_nHits)
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+
+        if ((0U == pGeom.m_actualHits) || (0U == dGeom.m_actualHits) || !(strictCut > 0.f))
+            return false;
+
+        if (!(strictCut < 1.e18f))
+        {
+            if (HasHitPairWithinMaxCut(dGeom, pGeom, centreSep, maxCut))
+            {
+                witnessDist = maxCut;
+                return true;
+            }
+            return false;
+        }
+
+        const float sphereUpper((centreSep + dGeom.m_sphereRadius) + pGeom.m_sphereRadius);
+        if ((sphereUpper < (strictCut * 0.9999f)) && !(sphereUpper > (maxCut * 0.9999f)))
+        {
+            witnessDist = sphereUpper;
+            return true;
+        }
+
+        const float dx0(dGeom.m_lx[0] - pGeom.m_lx[0]);
+        const float dy0(dGeom.m_ly[0] - pGeom.m_ly[0]);
+        const float dz0(dGeom.m_lz[0] - pGeom.m_lz[0]);
+        const float d0(std::sqrt(((dx0 * dx0) + (dy0 * dy0)) + (dz0 * dz0)));
+        if ((d0 < strictCut) && !(d0 > maxCut))
+        {
+            witnessDist = d0;
+            return true;
+        }
+
+        const float effCut(std::min(strictCut, maxCut));
+        const float cutoffSq(((effCut * effCut) * 1.0001f) + 1.e-3f);
+
+        if (!dGeom.m_leafNodes.empty())
+        {
+            const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
+            const std::size_t nLeaves(dGeom.m_leafNodes.size());
+            const float *const dbx(&dGeom.m_bx[0]);
+            const float *const dby(&dGeom.m_by[0]);
+            const float *const dbz(&dGeom.m_bz[0]);
+
+            for (std::size_t leafIdx = 0U; leafIdx < nLeaves; ++leafIdx)
+            {
+                const FastBVHNode &leaf(leaves[leafIdx]);
+                const float boxDistSq = BoxBoxDistSq(
+                    leaf.m_minX, leaf.m_minY, leaf.m_minZ, leaf.m_maxX, leaf.m_maxY, leaf.m_maxZ,
+                    pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+
+                if (boxDistSq >= cutoffSq)
+                    continue;
+
+                const int start(leaf.m_leftOrStart);
+                const int end(start + leaf.m_count);
+                for (int i = start; i < end; ++i)
+                {
+                    const float d2 = pGeom.NearestSquaredBounded(dbx[i], dby[i], dbz[i], cutoffSq);
+                    if (d2 < cutoffSq)
+                    {
+                        const float dist(std::sqrt(d2));
+                        if ((dist < strictCut) && !(dist > maxCut))
+                        {
+                            witnessDist = dist;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            const float *const dlx(&dGeom.m_lx[0]);
+            const float *const dly(&dGeom.m_ly[0]);
+            const float *const dlz(&dGeom.m_lz[0]);
+            const unsigned int nD(dGeom.m_actualHits);
+
+            for (unsigned int i = 0U; i < nD; ++i)
+            {
+                const float d2 = pGeom.NearestSquaredBounded(dlx[i], dly[i], dlz[i], cutoffSq);
+                if (d2 < cutoffSq)
+                {
+                    const float dist(std::sqrt(d2));
+                    if ((dist < strictCut) && !(dist > maxCut))
+                    {
+                        witnessDist = dist;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     *  @brief  Exact close-hit query capped at cutDist (e.g. 100 mm): returns true iff distanceToClosestHit <= cutDist,
+     *          populating exact distanceToClosestHit, closeHitFraction1, and closeHitFraction2.
+     */
+    static inline bool ComputeCloseHitsWithinCut(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom,
+        const float close1Sq, const float close2Sq, const float cutDist,
+        float &distanceToClosestHit, float &closeHitFraction1, float &closeHitFraction2)
+    {
+        if (0U == dGeom.m_nHits)
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+
+        if ((0U == pGeom.m_actualHits) || (0U == dGeom.m_actualHits))
+        {
+            distanceToClosestHit = std::numeric_limits<float>::max();
+            closeHitFraction1 = 0.f;
+            closeHitFraction2 = 0.f;
+            return !(distanceToClosestHit > cutDist);
+        }
+
+        const float closeMaxSq = (close1Sq > close2Sq) ? close1Sq : close2Sq;
+        const float closeBoundSq = (closeMaxSq > 0.f) ? ((closeMaxSq * 1.0001f) + 1.e-3f) : 0.f;
+        const float cutCapSq = (cutDist < 1.e18f) ?
+            std::max(closeBoundSq, ((cutDist * cutDist) * 1.0001f) + 1.e-3f) : std::numeric_limits<float>::max();
+
+        unsigned int nCloseHits1(0U), nCloseHits2(0U);
+        float minDistanceSquared(std::numeric_limits<float>::max());
+
+        if (!dGeom.m_leafNodes.empty())
+        {
+            const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
+            const std::size_t nLeaves(dGeom.m_leafNodes.size());
+            const float *const dbx(&dGeom.m_bx[0]);
+            const float *const dby(&dGeom.m_by[0]);
+            const float *const dbz(&dGeom.m_bz[0]);
+
+            for (std::size_t leafIdx = 0U; leafIdx < nLeaves; ++leafIdx)
+            {
+                const FastBVHNode &leaf(leaves[leafIdx]);
+                const float curCap = (minDistanceSquared < cutCapSq) ? minDistanceSquared : cutCapSq;
+                const float leafBound = (curCap > closeBoundSq) ? curCap : closeBoundSq;
+
+                const float boxDistSq = BoxBoxDistSq(
+                    leaf.m_minX, leaf.m_minY, leaf.m_minZ, leaf.m_maxX, leaf.m_maxY, leaf.m_maxZ,
+                    pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+
+                if (boxDistSq >= leafBound)
+                    continue;
+
+                const int start(leaf.m_leftOrStart);
+                const int end(start + leaf.m_count);
+                for (int i = start; i < end; ++i)
+                {
+                    const float hitCap = (minDistanceSquared < cutCapSq) ? minDistanceSquared : cutCapSq;
+                    const float boundSq = (hitCap > closeBoundSq) ? hitCap : closeBoundSq;
+                    const float d2 = pGeom.NearestSquaredBounded(dbx[i], dby[i], dbz[i], boundSq);
+
+                    if (d2 < boundSq)
+                    {
+                        if (d2 < minDistanceSquared)
+                            minDistanceSquared = d2;
+                        if (d2 < close1Sq)
+                            ++nCloseHits1;
+                        if (d2 < close2Sq)
+                            ++nCloseHits2;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const float *const dlx(&dGeom.m_lx[0]);
+            const float *const dly(&dGeom.m_ly[0]);
+            const float *const dlz(&dGeom.m_lz[0]);
+            const unsigned int nD(dGeom.m_actualHits);
+
+            for (unsigned int i = 0U; i < nD; ++i)
+            {
+                const float hitCap = (minDistanceSquared < cutCapSq) ? minDistanceSquared : cutCapSq;
+                const float boundSq = (hitCap > closeBoundSq) ? hitCap : closeBoundSq;
+                const float d2 = pGeom.NearestSquaredBounded(dlx[i], dly[i], dlz[i], boundSq);
+
+                if (d2 < boundSq)
+                {
+                    if (d2 < minDistanceSquared)
+                        minDistanceSquared = d2;
+                    if (d2 < close1Sq)
+                        ++nCloseHits1;
+                    if (d2 < close2Sq)
+                        ++nCloseHits2;
+                }
+            }
+        }
+
+        distanceToClosestHit = std::sqrt(minDistanceSquared);
+        if (distanceToClosestHit > cutDist)
+        {
+            closeHitFraction1 = 0.f;
+            closeHitFraction2 = 0.f;
+            return false;
+        }
+
+        closeHitFraction1 = static_cast<float>(nCloseHits1) / static_cast<float>(dGeom.m_nHits);
+        closeHitFraction2 = static_cast<float>(nCloseHits2) / static_cast<float>(dGeom.m_nHits);
+        return true;
+    }
+
+    /**
+     *  @brief  Two-stage tightened HitDistanceComparison: once a hit proves <= maxCut / < boolHitCut,
+     *          tightens BVH query ball to exactDistCut^2 while preserving exact distanceToClosestHit whenever < exactDistCut.
+     */
+    static inline bool ComputeHitDistanceBoundedTwoStage(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom,
+        const float close1Sq, const float close2Sq, const float exactDistCut, const float boolHitCut, const float maxCut,
+        float &distanceToClosestHit, float &closeHitFraction1, float &closeHitFraction2)
+    {
+        if (0U == dGeom.m_nHits)
+            throw pandora::StatusCodeException(pandora::STATUS_CODE_INVALID_PARAMETER);
+
+        if ((0U == pGeom.m_actualHits) || (0U == dGeom.m_actualHits))
+        {
+            distanceToClosestHit = std::numeric_limits<float>::max();
+            closeHitFraction1 = 0.f;
+            closeHitFraction2 = 0.f;
+            return !(distanceToClosestHit > maxCut);
+        }
+
+        const float closeMaxSq = (close1Sq > close2Sq) ? close1Sq : close2Sq;
+        const float closeBoundSq = (closeMaxSq > 0.f) ? ((closeMaxSq * 1.0001f) + 1.e-3f) : 0.f;
+        const float effBoolCut = std::min(maxCut, std::max(exactDistCut, boolHitCut));
+        const float effExactCut = std::min(effBoolCut, exactDistCut);
+
+        const float exactCapSq = std::max(closeBoundSq, ((effExactCut * effExactCut) * 1.0001f) + 1.e-3f);
+        const float boolCapSq = std::max(exactCapSq, ((effBoolCut * effBoolCut) * 1.0001f) + 1.e-3f);
+        const float maxCapSq = (maxCut < 1.e18f) ? std::max(boolCapSq, ((maxCut * maxCut) * 1.0001f) + 1.e-3f) : std::numeric_limits<float>::max();
+
+        const float boolProveSq = (effBoolCut * effBoolCut) * 0.9999f;
+        const float maxProveSq = (maxCut < 1.e18f) ? ((maxCut * maxCut) * 0.9999f) : std::numeric_limits<float>::max();
+        const bool boolEqExact = !(effBoolCut > effExactCut);
+
+        const float dx0(dGeom.m_lx[0] - pGeom.m_lx[0]);
+        const float dy0(dGeom.m_ly[0] - pGeom.m_ly[0]);
+        const float dz0(dGeom.m_lz[0] - pGeom.m_lz[0]);
+        float minDistanceSquared(((dx0 * dx0) + (dy0 * dy0)) + (dz0 * dz0));
+
+        unsigned int nCloseHits1(0U), nCloseHits2(0U);
+
+        auto getBoundSq = [&](const float curMinSq) -> float
+        {
+            if (curMinSq <= exactCapSq)
+                return (curMinSq > closeBoundSq) ? curMinSq : closeBoundSq;
+            if ((curMinSq <= boolProveSq) || (boolEqExact && (curMinSq <= maxProveSq)))
+                return exactCapSq;
+            if (curMinSq <= maxProveSq)
+                return boolCapSq;
+            return (curMinSq < maxCapSq) ? curMinSq : maxCapSq;
+        };
+
+        if (!dGeom.m_leafNodes.empty())
+        {
+            const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
+            const std::size_t nLeaves(dGeom.m_leafNodes.size());
+            const float *const dbx(&dGeom.m_bx[0]);
+            const float *const dby(&dGeom.m_by[0]);
+            const float *const dbz(&dGeom.m_bz[0]);
+
+            for (std::size_t leafIdx = 0U; leafIdx < nLeaves; ++leafIdx)
+            {
+                const FastBVHNode &leaf(leaves[leafIdx]);
+                const float leafBound = getBoundSq(minDistanceSquared);
+
+                const float boxDistSq = BoxBoxDistSq(
+                    leaf.m_minX, leaf.m_minY, leaf.m_minZ, leaf.m_maxX, leaf.m_maxY, leaf.m_maxZ,
+                    pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+
+                if (boxDistSq >= leafBound)
+                    continue;
+
+                const int start(leaf.m_leftOrStart);
+                const int end(start + leaf.m_count);
+                for (int i = start; i < end; ++i)
+                {
+                    const float boundSq = getBoundSq(minDistanceSquared);
+                    const float d2 = pGeom.NearestSquaredBounded(dbx[i], dby[i], dbz[i], boundSq);
+
+                    if (d2 < boundSq)
+                    {
+                        if (d2 < minDistanceSquared)
+                            minDistanceSquared = d2;
+                        if (d2 < close1Sq)
+                            ++nCloseHits1;
+                        if (d2 < close2Sq)
+                            ++nCloseHits2;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const float *const dlx(&dGeom.m_lx[0]);
+            const float *const dly(&dGeom.m_ly[0]);
+            const float *const dlz(&dGeom.m_lz[0]);
+            const unsigned int nD(dGeom.m_actualHits);
+
+            for (unsigned int i = 0U; i < nD; ++i)
+            {
+                const float boundSq = getBoundSq(minDistanceSquared);
+                const float d2 = pGeom.NearestSquaredBounded(dlx[i], dly[i], dlz[i], boundSq);
+
+                if (d2 < boundSq)
+                {
+                    if (d2 < minDistanceSquared)
+                        minDistanceSquared = d2;
+                    if (d2 < close1Sq)
+                        ++nCloseHits1;
+                    if (d2 < close2Sq)
+                        ++nCloseHits2;
+                }
+            }
+        }
+
+        distanceToClosestHit = std::sqrt(minDistanceSquared);
+        if (distanceToClosestHit > maxCut)
+            return false;
+
+        closeHitFraction1 = static_cast<float>(nCloseHits1) / static_cast<float>(dGeom.m_nHits);
+        closeHitFraction2 = static_cast<float>(nCloseHits2) / static_cast<float>(dGeom.m_nHits);
+        return true;
+    }
+
+    /**
+     *  @brief  Exact O(1) conservative test for whether any hit inside sphere (cx, cy, cz, radius) can lie inside
+     *          the forward half-cone (apex, unitDir, cosHalfAngle > 0). Returns false only when 0 hits are guaranteed.
+     */
+    static inline bool DoesConePossiblyIntersectSphere(
+        const float apexX, const float apexY, const float apexZ,
+        const float dirX, const float dirY, const float dirZ,
+        const float cosHalfAngle,
+        const float cx, const float cy, const float cz, const float radius)
+    {
+        if (!(cosHalfAngle > 0.f) || (cosHalfAngle >= 1.f))
+            return true;
+
+        const float vx(cx - apexX);
+        const float vy(cy - apexY);
+        const float vz(cz - apexZ);
+        const float d2(((vx * vx) + (vy * vy)) + (vz * vz));
+        const float d(std::sqrt(d2));
+        const float rSafe((radius * 1.0005f) + (1.e-2f + (1.e-5f * d)));
+
+        if (d <= rSafe)
+            return true;
+
+        const float zPar(((vx * dirX) + (vy * dirY)) + (vz * dirZ));
+        if ((zPar + rSafe) < 0.f)
+            return false;
+
+        const float rPerpSq(d2 - (zPar * zPar));
+        const float rPerp((rPerpSq > 0.f) ? std::sqrt(rPerpSq) : 0.f);
+        const float sinSq(1.f - (cosHalfAngle * cosHalfAngle));
+        const float sinHalfAngle((sinSq > 0.f) ? std::sqrt(sinSq) : 0.f);
+
+        if ((zPar <= 0.f) && (((cosHalfAngle * zPar) + (sinHalfAngle * rPerp)) <= 0.f))
+            return false;
+
+        if (((cosHalfAngle * rPerp) - (sinHalfAngle * zPar)) > rSafe)
+            return false;
+
+        return true;
+    }
+
+    /**
      *  @brief  Exact O(L_d + L_p) two-pointer contact layer details with per-layer AABB pruning
      */
     static inline void ComputeContactDetailsFast(const FastClusterGeom &dGeom, const FastClusterGeom &pGeom,
@@ -663,11 +1150,22 @@ public:
         const float dirX(pGeom.m_coneDirection.GetX());
         const float dirY(pGeom.m_coneDirection.GetY());
         const float dirZ(pGeom.m_coneDirection.GetZ());
+        const float minCos(std::min(cosHalfAngle1, std::min(cosHalfAngle2, cosHalfAngle3)));
+
+        if ((0U == dGeom.m_actualHits) || !DoesConePossiblyIntersectSphere(apexX, apexY, apexZ, dirX, dirY, dirZ, minCos,
+                dGeom.m_sphereCentre.GetX(), dGeom.m_sphereCentre.GetY(), dGeom.m_sphereCentre.GetZ(), dGeom.m_sphereRadius))
+        {
+            coneFraction1 = 0.f;
+            coneFraction2 = 0.f;
+            coneFraction3 = 0.f;
+            return;
+        }
+
         const float eps(std::numeric_limits<float>::epsilon());
 
-        const float *const dlx = (dGeom.m_actualHits > 0U) ? &dGeom.m_lx[0] : nullptr;
-        const float *const dly = (dGeom.m_actualHits > 0U) ? &dGeom.m_ly[0] : nullptr;
-        const float *const dlz = (dGeom.m_actualHits > 0U) ? &dGeom.m_lz[0] : nullptr;
+        const float *const dlx(&dGeom.m_lx[0]);
+        const float *const dly(&dGeom.m_ly[0]);
+        const float *const dlz(&dGeom.m_lz[0]);
         const unsigned int nD(dGeom.m_actualHits);
 
         unsigned int n1(0U), n2(0U), n3(0U);
@@ -724,11 +1222,18 @@ public:
         const float dirX(pGeom.m_coneDirection.GetX());
         const float dirY(pGeom.m_coneDirection.GetY());
         const float dirZ(pGeom.m_coneDirection.GetZ());
+
+        if ((0U == dGeom.m_actualHits) || !DoesConePossiblyIntersectSphere(apexX, apexY, apexZ, dirX, dirY, dirZ, cosHalfAngle1,
+                dGeom.m_sphereCentre.GetX(), dGeom.m_sphereCentre.GetY(), dGeom.m_sphereCentre.GetZ(), dGeom.m_sphereRadius))
+        {
+            return 0.f;
+        }
+
         const float eps(std::numeric_limits<float>::epsilon());
 
-        const float *const dlx = (dGeom.m_actualHits > 0U) ? &dGeom.m_lx[0] : nullptr;
-        const float *const dly = (dGeom.m_actualHits > 0U) ? &dGeom.m_ly[0] : nullptr;
-        const float *const dlz = (dGeom.m_actualHits > 0U) ? &dGeom.m_lz[0] : nullptr;
+        const float *const dlx(&dGeom.m_lx[0]);
+        const float *const dly(&dGeom.m_ly[0]);
+        const float *const dlz(&dGeom.m_lz[0]);
         const unsigned int nD(dGeom.m_actualHits);
 
         unsigned int n1(0U);
@@ -879,6 +1384,7 @@ public:
     float                               m_sphereRadius;     ///< Exact bounding sphere radius
 
     mutable pandora::CartesianVector    m_initialDir;       ///< Lazily cached GetInitialDirection()
+    mutable float                       m_initialDirMagSq;  ///< Magnitude squared of m_initialDir
     mutable bool                        m_hasInitialDir;    ///< Whether m_initialDir is populated
     mutable pandora::CartesianVector    m_coneApex;         ///< Lazily cached parent cone apex
     mutable pandora::CartesianVector    m_coneDirection;    ///< Lazily cached parent cone unit direction

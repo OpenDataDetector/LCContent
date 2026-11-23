@@ -40,6 +40,14 @@ namespace
         Helix   m_helix;
         float   m_calZ;
         float   m_phi0Ref;
+        float   m_refZ;
+        float   m_momZ;
+        float   m_charge;
+        float   m_pxy;
+        float   m_radius;
+        float   m_xCentre;
+        float   m_yCentre;
+        bool    m_zeroMomZ;
     };
 
     struct CachedParentTracks
@@ -55,22 +63,63 @@ namespace
         }
     };
 
+    struct FastChargedContact
+    {
+        int     m_parentCid;
+        float   m_parentTrackEnergy;
+        float   m_totalEvidence;
+    };
+
+    struct CachedDaughterScoreProps
+    {
+        float   m_layerCorrection;
+        float   m_angularCorrection;
+        float   m_energyCorrection;
+        float   m_photonCorrection;
+        float   m_lowEnergyCorrection;
+    };
+
     struct MfrParentSoATable
     {
-        std::vector<int>    m_cid;
-        std::vector<float>  m_minX;
-        std::vector<float>  m_maxX;
-        std::vector<float>  m_minY;
-        std::vector<float>  m_maxY;
-        std::vector<float>  m_minZ;
-        std::vector<float>  m_maxZ;
-        std::vector<float>  m_cx;
-        std::vector<float>  m_cy;
-        std::vector<float>  m_cz;
-        std::vector<float>  m_rad;
+        enum { N_SLABS = 32 };
+
+        std::vector<int>        m_cid;
+        std::vector<float>      m_minX;
+        std::vector<float>      m_maxX;
+        std::vector<float>      m_minY;
+        std::vector<float>      m_maxY;
+        std::vector<float>      m_minZ;
+        std::vector<float>      m_maxZ;
+        std::vector<float>      m_cx;
+        std::vector<float>      m_cy;
+        std::vector<float>      m_cz;
+        std::vector<float>      m_rad;
+        std::size_t             m_nWords;
+        bool                    m_useGrid;
+        std::vector<uint64_t>   m_xSlabs;
+        std::vector<uint64_t>   m_ySlabs;
+        std::vector<uint64_t>   m_zSlabs;
+
+        MfrParentSoATable() :
+            m_nWords(0U),
+            m_useGrid(false)
+        {
+        }
+
+        static inline int SlabXY(const float v)
+        {
+            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.005f)));
+            return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
+        }
+
+        static inline int SlabZ(const float z)
+        {
+            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 300.f))));
+            return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
+        }
 
         void Rebuild(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
-            const std::vector<FastClusterGeom> &geoms)
+            const std::vector<FastClusterGeom> &geoms, const float singleAxisCut)
         {
             m_cid.clear();
             m_minX.clear();
@@ -102,6 +151,34 @@ namespace
                 m_cz.push_back(g.m_sphereCentre.GetZ());
                 m_rad.push_back(g.m_sphereRadius);
             }
+
+            const std::size_t nP(m_cid.size());
+            m_nWords = (nP + 63U) >> 6U;
+            m_useGrid = (singleAxisCut < 1.e5f);
+
+            if ((0U == nP) || !m_useGrid)
+                return;
+
+            m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+            m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+            m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+
+            const float pad(singleAxisCut + 1.f);
+            for (std::size_t k = 0U; k < nP; ++k)
+            {
+                const std::size_t w(k >> 6U);
+                const uint64_t bit(1ULL << (k & 63U));
+                const int xLo(SlabXY(m_minX[k] - pad)), xHi(SlabXY(m_maxX[k] + pad));
+                const int yLo(SlabXY(m_minY[k] - pad)), yHi(SlabXY(m_maxY[k] + pad));
+                const int zLo(SlabZ(m_minZ[k] - pad)), zHi(SlabZ(m_maxZ[k] + pad));
+
+                for (int s = xLo; s <= xHi; ++s)
+                    m_xSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+                for (int s = yLo; s <= yHi; ++s)
+                    m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+                for (int s = zLo; s <= zHi; ++s)
+                    m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+            }
         }
     };
 
@@ -123,16 +200,99 @@ namespace
             const Helix helix(calPos, pTrack->GetTrackStateAtCalorimeter().GetMomentum(), pTrack->GetCharge(), bField);
             const CartesianVector &refPt(helix.GetReferencePoint());
             const float phi0Ref(std::atan2(refPt.GetY() - helix.GetYCentre(), refPt.GetX() - helix.GetXCentre()));
-            pTracks.m_tracks.push_back(CachedTrackHelix{helix, calPos.GetZ(), phi0Ref});
+            const float momZ(helix.GetMomentum().GetZ());
+            CachedTrackHelix item{
+                helix,
+                calPos.GetZ(),
+                phi0Ref,
+                refPt.GetZ(),
+                momZ,
+                helix.GetCharge(),
+                helix.GetPxy(),
+                helix.GetRadius(),
+                helix.GetXCentre(),
+                helix.GetYCentre(),
+                (std::fabs(momZ) < std::numeric_limits<float>::epsilon())
+            };
+            pTracks.m_tracks.push_back(item);
         }
 
         pTracks.m_trackEnergySum = trackEnergySum;
         pTracks.m_ready = true;
     }
 
-    inline void ClusterHelixComparisonFast(const Pandora &pandora, const FastClusterGeom &dGeom, const float daughterInnerZ,
+    inline unsigned int GetNLayersCrossedFast(const PseudoLayerPlugin *const pPseudoLayerPlugin,
+        const CachedTrackHelix &trk, const float zEnd, const unsigned int maxLayersCrossed)
+    {
+        const float zStart(trk.m_calZ);
+        const float deltaZ((zEnd - zStart) / 50.f);
+
+        if (std::fabs(deltaZ) < 0.001f)
+            return 0U;
+
+        if (trk.m_zeroMomZ)
+            throw StatusCodeException(STATUS_CODE_NOT_FOUND);
+
+        const float refZ(trk.m_refZ);
+        const float momZ(trk.m_momZ);
+        const float phi0Ref(trk.m_phi0Ref);
+        const float chargePxy(trk.m_charge * trk.m_pxy);
+        const float radius(trk.m_radius);
+        const float xCentre(trk.m_xCentre);
+        const float yCentre(trk.m_yCentre);
+
+        const float genericTimeStart((zStart - refZ) / momZ);
+        const float phiStart(phi0Ref - ((chargePxy * genericTimeStart) / radius));
+        CartesianVector intersectionPoint(xCentre + (radius * std::cos(phiStart)), yCentre + (radius * std::sin(phiStart)), zStart);
+
+        const unsigned int MAX_LAYER(std::numeric_limits<unsigned int>::max());
+        unsigned int startLayer(MAX_LAYER);
+
+        try
+        {
+            startLayer = pPseudoLayerPlugin->GetPseudoLayer(intersectionPoint);
+        }
+        catch (StatusCodeException &)
+        {
+            return MAX_LAYER;
+        }
+
+        unsigned int currentLayer(startLayer), layerCount(0U);
+        const double zLimit(std::fabs(static_cast<double>(zEnd) + (0.5 * static_cast<double>(deltaZ))));
+
+        if (static_cast<double>(std::fabs(zStart)) < zLimit)
+        {
+            for (float z = zStart + deltaZ; static_cast<double>(std::fabs(z)) < zLimit; z += deltaZ)
+            {
+                const float genericTime((z - refZ) / momZ);
+                const float phi(phi0Ref - ((chargePxy * genericTime) / radius));
+                intersectionPoint.SetValues(xCentre + (radius * std::cos(phi)), yCentre + (radius * std::sin(phi)), z);
+
+                try
+                {
+                    const unsigned int iLayer(pPseudoLayerPlugin->GetPseudoLayer(intersectionPoint));
+                    if (iLayer != currentLayer)
+                    {
+                        layerCount += ((iLayer > currentLayer) ? (iLayer - currentLayer) : (currentLayer - iLayer));
+                        if (layerCount > maxLayersCrossed)
+                            return layerCount;
+                        currentLayer = iLayer;
+                    }
+                }
+                catch (StatusCodeException &)
+                {
+                    continue;
+                }
+            }
+        }
+
+        return layerCount;
+    }
+
+    inline void ClusterHelixComparisonFast(const PseudoLayerPlugin *const pPseudoLayerPlugin,
+        const FastClusterGeom &dGeom, const float daughterInnerZ,
         const FastClusterGeom &pGeom, CachedParentTracks &pTracks, const float bField,
-        const ChargedClusterContact::Parameters &params,
+        const ChargedClusterContact::Parameters &params, const float helixActiveCut,
         float &parentTrackEnergy, float &meanDistanceOut, float &closestDistanceOut)
     {
         const Cluster *const pParentCluster(pGeom.m_pCluster);
@@ -145,11 +305,15 @@ namespace
 
         const float clusterZPosition(daughterInnerZ);
         const unsigned int maxOccupiedLayers(passMipFractionCut ? std::numeric_limits<unsigned int>::max() : params.m_nHelixComparisonLayers);
+        const bool distanceCannotFail((startLayer <= endLayer) && !dGeom.m_layers.empty() && (maxOccupiedLayers > 0U));
 
         EnsureParentTracksBuilt(pParentCluster, bField, pTracks);
 
         float bestMeanDist(std::numeric_limits<float>::max());
         float bestClosestDist(std::numeric_limits<float>::max());
+
+        const float dMinX(dGeom.m_minX), dMaxX(dGeom.m_maxX);
+        const float dMinY(dGeom.m_minY), dMaxY(dGeom.m_maxY);
 
         for (std::size_t tIdx = 0U, nT = pTracks.m_tracks.size(); tIdx < nT; ++tIdx)
         {
@@ -162,21 +326,56 @@ namespace
                 continue;
             }
 
-            const unsigned int nLayersCrossed(FragmentRemovalHelper::GetNLayersCrossed(pandora, trk.m_helix, trackCalorimeterZPosition, clusterZPosition));
-            if (nLayersCrossed > params.m_maxLayersCrossedByHelix)
-                continue;
+            if (trk.m_zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 50.f) >= 0.001f))
+                throw StatusCodeException(STATUS_CODE_NOT_FOUND);
+
+            if (distanceCannotFail)
+            {
+                const float curCut = (bestClosestDist < helixActiveCut) ? bestClosestDist : helixActiveCut;
+                const float cutSafe = (curCut * 1.001f) + 1.f;
+                const float xC(trk.m_xCentre);
+                const float yC(trk.m_yCentre);
+                const float rad(trk.m_radius);
+
+                const float dxMin = (xC < dMinX) ? (dMinX - xC) : ((xC > dMaxX) ? (xC - dMaxX) : 0.f);
+                const float dyMin = (yC < dMinY) ? (dMinY - yC) : ((yC > dMaxY) ? (yC - dMaxY) : 0.f);
+                const float outerR(rad + cutSafe);
+                if (((dxMin * dxMin) + (dyMin * dyMin)) > (outerR * outerR))
+                    continue;
+
+                if (rad > cutSafe)
+                {
+                    const float dxMax = std::max(std::fabs(xC - dMinX), std::fabs(xC - dMaxX));
+                    const float dyMax = std::max(std::fabs(yC - dMinY), std::fabs(yC - dMaxY));
+                    const float innerR(rad - cutSafe);
+                    if (((dxMax * dxMax) + (dyMax * dyMax)) < (innerR * innerR))
+                        continue;
+                }
+            }
 
             float meanDistanceToHelix(std::numeric_limits<float>::max());
             float closestDistanceToHelix(std::numeric_limits<float>::max());
 
-            PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, FastClusterGeom::ComputeClusterHelixDistanceFast(dGeom, trk.m_helix,
+            const StatusCode distStatus(FastClusterGeom::ComputeClusterHelixDistanceFast(dGeom, trk.m_helix,
                 trk.m_phi0Ref, startLayer, endLayer, maxOccupiedLayers, closestDistanceToHelix, meanDistanceToHelix));
 
-            if (closestDistanceToHelix < bestClosestDist)
+            if (STATUS_CODE_SUCCESS != distStatus)
             {
-                bestMeanDist = meanDistanceToHelix;
-                bestClosestDist = closestDistanceToHelix;
+                const unsigned int nLayersCrossed(GetNLayersCrossedFast(pPseudoLayerPlugin, trk, clusterZPosition, params.m_maxLayersCrossedByHelix));
+                if (nLayersCrossed > params.m_maxLayersCrossedByHelix)
+                    continue;
+                throw StatusCodeException(distStatus);
             }
+
+            if ((closestDistanceToHelix >= bestClosestDist) || (closestDistanceToHelix > helixActiveCut))
+                continue;
+
+            const unsigned int nLayersCrossed(GetNLayersCrossedFast(pPseudoLayerPlugin, trk, clusterZPosition, params.m_maxLayersCrossedByHelix));
+            if (nLayersCrossed > params.m_maxLayersCrossedByHelix)
+                continue;
+
+            bestMeanDist = meanDistanceToHelix;
+            bestClosestDist = closestDistanceToHelix;
         }
 
         parentTrackEnergy = pTracks.m_trackEnergySum;
@@ -184,17 +383,138 @@ namespace
         closestDistanceOut = bestClosestDist;
     }
 
-    inline bool EvaluateChargedGates3To5(const Pandora &pandora, const FastClusterGeom &dGeom,
-        uint8_t &hasDaughterZ, float &daughterZ, const FastClusterGeom &pGeom, CachedParentTracks &pTracks,
-        const float bField, const ChargedClusterContact::Parameters &params,
-        const float close1Sq, const float close2Sq, const float maxCut, ChargedClusterContact &outContact)
+    struct ChargedGateCuts
     {
-        if (dGeom.GetInitialDirection().GetCosOpeningAngle(pGeom.GetInitialDirection()) < params.m_minCosOpeningAngle)
+        float           m_exactDistCut;
+        float           m_maxHitDistance;
+        unsigned int    m_minDaughterInnerLayer;
+        unsigned int    m_cutNLayers;
+        float           m_cutConeFraction1;
+        float           m_cutMeanDistHelix;
+        float           m_cutClosestDistHelix;
+        float           m_helixActiveCut;
+        bool            m_canSkipFarHits;
+    };
+
+    inline bool EvaluateChargedGates3To5(const Pandora &pandora, const PseudoLayerPlugin *const pPseudoLayerPlugin,
+        const FastClusterGeom &dGeom, uint8_t &hasDaughterZ, float &daughterZ,
+        const FastClusterGeom &pGeom, CachedParentTracks &pTracks,
+        const float bField, const ChargedClusterContact::Parameters &params,
+        const float close1Sq, const float close2Sq, const float maxCut,
+        const float aabbDistSq, const float centreSep, const ChargedGateCuts &gateCuts,
+        ChargedClusterContact &outContact, bool &alreadyPassedContactCuts)
+    {
+        if (!FastClusterGeom::PassesCosOpeningAngleCut(dGeom, pGeom, params.m_minCosOpeningAngle))
             return false;
+
+        if (gateCuts.m_canSkipFarHits && (gateCuts.m_exactDistCut < maxCut))
+        {
+            const float exactSafeSq = ((gateCuts.m_exactDistCut * gateCuts.m_exactDistCut) * 1.0002f) + 1.e-2f;
+            float distanceToClosestHit(std::numeric_limits<float>::max());
+            float closeHitFraction1(0.f), closeHitFraction2(0.f);
+
+            if (aabbDistSq <= exactSafeSq)
+            {
+                if (FastClusterGeom::ComputeCloseHitsWithinCut(dGeom, pGeom, close1Sq, close2Sq, gateCuts.m_exactDistCut,
+                        distanceToClosestHit, closeHitFraction1, closeHitFraction2))
+                {
+                    unsigned int nContactLayers(0U);
+                    float contactFraction(0.f);
+                    FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+
+                    float coneFraction1(0.f), coneFraction2(0.f), coneFraction3(0.f);
+                    FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
+                        params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
+                        coneFraction1, coneFraction2, coneFraction3);
+
+                    if (!hasDaughterZ)
+                    {
+                        daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
+                        hasDaughterZ = 1U;
+                    }
+
+                    float parentTrackEnergy(0.f);
+                    float meanDistanceToHelix(std::numeric_limits<float>::max());
+                    float closestDistanceToHelix(std::numeric_limits<float>::max());
+                    ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
+                        parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+
+                    outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
+                        nContactLayers, contactFraction, coneFraction1, coneFraction2, coneFraction3,
+                        closeHitFraction1, closeHitFraction2, distanceToClosestHit,
+                        parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+                    alreadyPassedContactCuts = false;
+                    return true;
+                }
+            }
+            else if (0U == dGeom.m_nHits)
+            {
+                throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
+            }
+
+            // Proven: distanceToClosestHit > exactDistCut, closeHitFraction1 == 0, closeHitFraction2 == 0
+            unsigned int nContactLayers(0U);
+            float contactFraction(0.f);
+            FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+
+            float coneFraction1(0.f), coneFraction2(0.f), coneFraction3(0.f);
+            FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
+                params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
+                coneFraction1, coneFraction2, coneFraction3);
+
+            if (!hasDaughterZ)
+            {
+                daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
+                hasDaughterZ = 1U;
+            }
+
+            float parentTrackEnergy(0.f);
+            float meanDistanceToHelix(std::numeric_limits<float>::max());
+            float closestDistanceToHelix(std::numeric_limits<float>::max());
+            ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
+                parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+
+            const bool passesNonDistCuts =
+                (nContactLayers > gateCuts.m_cutNLayers) ||
+                (coneFraction1 > gateCuts.m_cutConeFraction1) ||
+                (meanDistanceToHelix < gateCuts.m_cutMeanDistHelix) ||
+                (closestDistanceToHelix < gateCuts.m_cutClosestDistHelix);
+
+            float sentinelDist(maxCut);
+            if (passesNonDistCuts)
+            {
+                if (!FastClusterGeom::HasHitPairWithinMaxCut(dGeom, pGeom, centreSep, maxCut))
+                    return false;
+            }
+            else if ((dGeom.m_innerLayer > gateCuts.m_minDaughterInnerLayer) && (gateCuts.m_maxHitDistance > gateCuts.m_exactDistCut))
+            {
+                const float maxHitSafeSq = ((gateCuts.m_maxHitDistance * gateCuts.m_maxHitDistance) * 1.0002f) + 1.e-2f;
+                if (aabbDistSq >= maxHitSafeSq)
+                    return false;
+
+                if (!FastClusterGeom::HasHitPairStrictlyWithinCut(dGeom, pGeom, centreSep, gateCuts.m_maxHitDistance, maxCut, sentinelDist))
+                    return false;
+            }
+            else
+            {
+                return false;
+            }
+
+            outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
+                nContactLayers, contactFraction, coneFraction1, coneFraction2, coneFraction3,
+                0.f, 0.f, sentinelDist,
+                parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+            alreadyPassedContactCuts = true;
+            return true;
+        }
+
+        const float boolHitCut = (dGeom.m_innerLayer > gateCuts.m_minDaughterInnerLayer) ?
+            std::max(gateCuts.m_exactDistCut, gateCuts.m_maxHitDistance) : gateCuts.m_exactDistCut;
 
         float distanceToClosestHit(std::numeric_limits<float>::max());
         float closeHitFraction1(0.f), closeHitFraction2(0.f);
-        if (!FastClusterGeom::ComputeHitDistanceBounded(dGeom, pGeom, close1Sq, close2Sq, maxCut,
+        if (!FastClusterGeom::ComputeHitDistanceBoundedTwoStage(dGeom, pGeom, close1Sq, close2Sq,
+                gateCuts.m_exactDistCut, boolHitCut, maxCut,
                 distanceToClosestHit, closeHitFraction1, closeHitFraction2))
         {
             return false;
@@ -218,13 +538,14 @@ namespace
         float parentTrackEnergy(0.f);
         float meanDistanceToHelix(std::numeric_limits<float>::max());
         float closestDistanceToHelix(std::numeric_limits<float>::max());
-        ClusterHelixComparisonFast(pandora, dGeom, daughterZ, pGeom, pTracks, bField, params,
+        ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
             parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
 
         outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
             nContactLayers, contactFraction, coneFraction1, coneFraction2, coneFraction3,
             closeHitFraction1, closeHitFraction2, distanceToClosestHit,
             parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
+        alreadyPassedContactCuts = false;
         return true;
     }
 } // anonymous namespace
@@ -336,14 +657,12 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
 
     const Pandora &pandora(this->GetPandora());
     const ParticleId *const pParticleId(PandoraContentApi::GetPlugins(*this)->GetParticleId());
+    const PseudoLayerPlugin *const pPseudoLayerPlugin(pandora.GetPlugins()->GetPseudoLayerPlugin());
     const float bField(pandora.GetPlugins()->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f)));
 
     const int nInit(static_cast<int>(pClusterList->size()));
     std::vector<const Cluster *> clusters(nInit, nullptr);
 
-    m_ptrToCid.clear();
-    m_ptrToCid.reserve(static_cast<std::size_t>(nInit) * 2U);
-    m_cachedCorrectionLayer.assign(nInit, -1);
     m_cachedIsLeaving.assign(nInit, -1);
 
     std::vector<uint8_t> alive(nInit, 1U);
@@ -351,11 +670,23 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     std::vector<uint8_t> isValidDaughter(nInit, 0U);
     std::vector<uint8_t> hasDaughterZ(nInit, 0U);
     std::vector<float> daughterZ(nInit, 0.f);
+    std::vector<uint8_t> hasTrackCompE(nInit, 0U);
+    std::vector<float> trackCompE(nInit, 0.f);
+    std::vector<uint8_t> hasDaughterProps(nInit, 0U);
+    std::vector<CachedDaughterScoreProps> daughterProps(nInit);
     std::vector<FastClusterGeom> geoms(nInit);
     std::vector<CachedParentTracks> parentTracks(nInit);
     std::vector<int> lastModifiedPass(nInit, 0);
     std::vector<int> lastEvalPass(nInit, 0);
-    std::vector<std::vector<int> > daughterParentCids(nInit);
+    std::vector<std::vector<FastChargedContact> > contactsByDaughter(nInit);
+
+    std::vector<uint8_t> dHasBest(nInit, 0U);
+    std::vector<float> dBestExcess(nInit, 0.f);
+    std::vector<float> dBestParentEnergy(nInit, 0.f);
+    std::vector<int> dBestParentCid(nInit, -1);
+
+    std::vector<int> sortedDaughterCids;
+    sortedDaughterCids.reserve(static_cast<std::size_t>(nInit));
     std::vector<int> modifiedCids;
     modifiedCids.reserve(256U);
 
@@ -364,7 +695,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     {
         const Cluster *const pCluster(*iter);
         clusters[initCid] = pCluster;
-        m_ptrToCid.emplace(pCluster, initCid);
 
         const bool isNonLepton(!pParticleId->IsMuon(pCluster) && !pParticleId->IsElectron(pCluster));
         if (!isNonLepton)
@@ -380,7 +710,23 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         isValidDaughter[initCid] = validD ? 1U : 0U;
         if (validP || validD)
             geoms[initCid].Build(pCluster);
+        if (validD)
+            sortedDaughterCids.push_back(initCid);
     }
+
+    auto daughterOrderLess = [&](const int a, const int b) -> bool
+    {
+        if (SortingHelper::SortClustersByNHits(clusters[a], clusters[b]))
+            return true;
+        if (SortingHelper::SortClustersByNHits(clusters[b], clusters[a]))
+            return false;
+        return (clusters[a] < clusters[b]);
+    };
+
+    std::sort(sortedDaughterCids.begin(), sortedDaughterCids.end(),
+        [&](const int a, const int b) { return clusters[a] < clusters[b]; });
+    std::stable_sort(sortedDaughterCids.begin(), sortedDaughterCids.end(),
+        [&](const int a, const int b) { return SortingHelper::SortClustersByNHits(clusters[a], clusters[b]); });
 
     const float maxCut(m_contactCutMaxDistance);
     const float singleAxisCut = (maxCut < 1.e18f) ? (maxCut * 1.00001f + 1.e-3f) : std::numeric_limits<float>::max();
@@ -389,14 +735,32 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     const float close1Sq(m_contactParameters.m_closeHitDistance1 * m_contactParameters.m_closeHitDistance1);
     const float close2Sq(m_contactParameters.m_closeHitDistance2 * m_contactParameters.m_closeHitDistance2);
 
+    ChargedGateCuts gateCuts;
+    gateCuts.m_exactDistCut = std::max(m_distanceEvidence1,
+        std::max(m_contactParameters.m_closeHitDistance1, m_contactParameters.m_closeHitDistance2));
+    gateCuts.m_maxHitDistance = m_contactCutMaxHitDistance;
+    gateCuts.m_minDaughterInnerLayer = m_contactCutMinDaughterInnerLayer;
+    gateCuts.m_cutNLayers = m_contactCutNLayers;
+    gateCuts.m_cutConeFraction1 = m_contactCutConeFraction1;
+    gateCuts.m_cutMeanDistHelix = m_contactCutMeanDistanceToHelix;
+    gateCuts.m_cutClosestDistHelix = m_contactCutClosestDistanceToHelix;
+    gateCuts.m_helixActiveCut = (std::max(m_contactCutMeanDistanceToHelix,
+        std::max(m_contactCutClosestDistanceToHelix, m_closestTrackEvidence1)) * 1.0001f) + 1.e-2f;
+    gateCuts.m_canSkipFarHits = (m_contactCutCloseHitFraction1 >= 0.f) && (m_contactCutCloseHitFraction2 >= 0.f);
+
     MfrParentSoATable parentTable;
-    parentTable.Rebuild(nInit, alive, isValidParent, geoms);
+    parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
     bool parentTableDirty(false);
 
-    auto evalDaughterFull = [&](const int d, ChargedClusterContactVector &outContacts, std::vector<int> &outCids)
+    std::vector<uint64_t> candWords;
+
+    auto evalDaughterFull = [&](const int d, std::vector<FastChargedContact> &outContacts)
     {
         outContacts.clear();
-        outCids.clear();
+
+        const std::size_t nP(parentTable.m_cid.size());
+        if (0U == nP)
+            return;
 
         const FastClusterGeom &dGeom(geoms[d]);
         const float dMinX(dGeom.m_minX), dMaxX(dGeom.m_maxX);
@@ -406,10 +770,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         const float dCy(dGeom.m_sphereCentre.GetY());
         const float dCz(dGeom.m_sphereCentre.GetZ());
         const float dRad(dGeom.m_sphereRadius);
-
-        const std::size_t nP(parentTable.m_cid.size());
-        if (0U == nP)
-            return;
 
         const int *const pCid(&parentTable.m_cid[0]);
         const float *const pMinX(&parentTable.m_minX[0]);
@@ -423,64 +783,314 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         const float *const pCz(&parentTable.m_cz[0]);
         const float *const pRad(&parentTable.m_rad[0]);
 
+        const std::size_t nWords(parentTable.m_nWords);
+        const bool useGrid(parentTable.m_useGrid);
+        const int xLo(useGrid ? MfrParentSoATable::SlabXY(dMinX) : 0);
+        const int xHi(useGrid ? MfrParentSoATable::SlabXY(dMaxX) : 0);
+        const int yLo(useGrid ? MfrParentSoATable::SlabXY(dMinY) : 0);
+        const int yHi(useGrid ? MfrParentSoATable::SlabXY(dMaxY) : 0);
+        const int zLo(useGrid ? MfrParentSoATable::SlabZ(dMinZ) : 0);
+        const int zHi(useGrid ? MfrParentSoATable::SlabZ(dMaxZ) : 0);
+        const uint64_t *const xSlabs(useGrid ? &parentTable.m_xSlabs[0] : nullptr);
+        const uint64_t *const ySlabs(useGrid ? &parentTable.m_ySlabs[0] : nullptr);
+        const uint64_t *const zSlabs(useGrid ? &parentTable.m_zSlabs[0] : nullptr);
+
         ChargedClusterContact candidate(nullptr, nullptr, 0U, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
 
-        for (std::size_t k = 0U; k < nP; ++k)
+        for (std::size_t w = 0U; w < nWords; ++w)
         {
-            const float ax = (dMinX > pMaxX[k]) ? (dMinX - pMaxX[k]) : ((pMinX[k] > dMaxX) ? (pMinX[k] - dMaxX) : 0.f);
-            if (ax > singleAxisCut)
-                continue;
-
-            const float ay = (dMinY > pMaxY[k]) ? (dMinY - pMaxY[k]) : ((pMinY[k] > dMaxY) ? (pMinY[k] - dMaxY) : 0.f);
-            if (ay > singleAxisCut)
-                continue;
-
-            const float az = (dMinZ > pMaxZ[k]) ? (dMinZ - pMaxZ[k]) : ((pMinZ[k] > dMaxZ) ? (pMinZ[k] - dMaxZ) : 0.f);
-            if (az > singleAxisCut)
-                continue;
-
-            const float aabbDistSq(((ax * ax) + (ay * ay)) + (az * az));
-            if (aabbDistSq > cutoffSq)
-                continue;
-            if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
-                continue;
-
-            const int q(pCid[k]);
-            if (q == d)
-                continue;
-
-            const float sdx(dCx - pCx[k]);
-            const float sdy(dCy - pCy[k]);
-            const float sdz(dCz - pCz[k]);
-            const float centreSep(std::sqrt(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz)));
-            if ((centreSep - dRad - pRad[k]) > maxCut)
-                continue;
-
-            if (!EvaluateChargedGates3To5(pandora, dGeom, hasDaughterZ[d], daughterZ[d], geoms[q], parentTracks[q],
-                    bField, m_contactParameters, close1Sq, close2Sq, maxCut, candidate))
+            uint64_t mask(0ULL);
+            if (useGrid)
             {
-                continue;
+                uint64_t mx(xSlabs[static_cast<std::size_t>(xLo) * nWords + w]);
+                for (int s = xLo + 1; s <= xHi; ++s)
+                    mx |= xSlabs[static_cast<std::size_t>(s) * nWords + w];
+
+                uint64_t my(ySlabs[static_cast<std::size_t>(yLo) * nWords + w]);
+                for (int s = yLo + 1; s <= yHi; ++s)
+                    my |= ySlabs[static_cast<std::size_t>(s) * nWords + w];
+
+                uint64_t mz(zSlabs[static_cast<std::size_t>(zLo) * nWords + w]);
+                for (int s = zLo + 1; s <= zHi; ++s)
+                    mz |= zSlabs[static_cast<std::size_t>(s) * nWords + w];
+
+                mask = mx & my & mz;
+            }
+            else
+            {
+                const std::size_t rem(nP - (w << 6U));
+                mask = (rem >= 64U) ? ~0ULL : ((1ULL << rem) - 1ULL);
             }
 
-            if (this->PassesClusterContactCuts(candidate))
+            while (0ULL != mask)
             {
-                outContacts.push_back(candidate);
-                outCids.push_back(q);
+                const int bit(__builtin_ctzll(mask));
+                mask &= (mask - 1ULL);
+                const std::size_t k((w << 6U) + static_cast<std::size_t>(bit));
+
+                const float az = (dMinZ > pMaxZ[k]) ? (dMinZ - pMaxZ[k]) : ((pMinZ[k] > dMaxZ) ? (pMinZ[k] - dMaxZ) : 0.f);
+                if (az > singleAxisCut)
+                    continue;
+
+                const float ax = (dMinX > pMaxX[k]) ? (dMinX - pMaxX[k]) : ((pMinX[k] > dMaxX) ? (pMinX[k] - dMaxX) : 0.f);
+                if (ax > singleAxisCut)
+                    continue;
+
+                const float ay = (dMinY > pMaxY[k]) ? (dMinY - pMaxY[k]) : ((pMinY[k] > dMaxY) ? (pMinY[k] - dMaxY) : 0.f);
+                if (ay > singleAxisCut)
+                    continue;
+
+                const float aabbDistSq(((ax * ax) + (ay * ay)) + (az * az));
+                if (aabbDistSq > cutoffSq)
+                    continue;
+                if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
+                    continue;
+
+                const int q(pCid[k]);
+                if (q == d)
+                    continue;
+
+                const float sdx(dCx - pCx[k]);
+                const float sdy(dCy - pCy[k]);
+                const float sdz(dCz - pCz[k]);
+                const float centreSep(std::sqrt(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz)));
+                if ((centreSep - dRad - pRad[k]) > maxCut)
+                    continue;
+
+                bool alreadyPassedCuts(false);
+                if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, hasDaughterZ[d], daughterZ[d],
+                        geoms[q], parentTracks[q], bField, m_contactParameters,
+                        close1Sq, close2Sq, maxCut, aabbDistSq, centreSep, gateCuts, candidate, alreadyPassedCuts))
+                {
+                    continue;
+                }
+
+                if (alreadyPassedCuts || this->PassesClusterContactCuts(candidate))
+                {
+                    outContacts.push_back(FastChargedContact{
+                        q,
+                        candidate.GetParentTrackEnergy(),
+                        this->GetTotalEvidenceForMerge(candidate)
+                    });
+                }
             }
+        }
+    };
+
+    auto getTrackCompEnergy = [&](const int cid) -> float
+    {
+        if (!hasTrackCompE[cid])
+        {
+            trackCompE[cid] = clusters[cid]->GetTrackComparisonEnergy(pandora);
+            hasTrackCompE[cid] = 1U;
+        }
+        return trackCompE[cid];
+    };
+
+    auto ensureDaughterProps = [&](const int d) -> const CachedDaughterScoreProps &
+    {
+        if (!hasDaughterProps[d])
+        {
+            const Cluster *const pDaughterCluster(clusters[d]);
+            const unsigned int correctionLayer(this->GetClusterCorrectionLayer(pDaughterCluster));
+
+            float layerCorrection(0.f);
+            if (correctionLayer < m_layerCorrectionLayerValue1)
+            {
+                layerCorrection = m_layerCorrection1;
+            }
+            else if (correctionLayer < m_layerCorrectionLayerValue2)
+            {
+                layerCorrection = m_layerCorrection2;
+            }
+            else if (correctionLayer < m_layerCorrectionLayerValue3)
+            {
+                layerCorrection = m_layerCorrection3;
+            }
+            else
+            {
+                layerCorrection = m_layerCorrection4;
+            }
+
+            const unsigned int innerLayer(pDaughterCluster->GetInnerPseudoLayer());
+            const unsigned int outerLayer(pDaughterCluster->GetOuterPseudoLayer());
+            if ((outerLayer - innerLayer < m_layerCorrectionLayerSpan) && (innerLayer > m_layerCorrectionMinInnerLayer))
+                layerCorrection = m_layerCorrection5;
+
+            float energyCorrection(0.f);
+            const float daughterClusterEnergy(pDaughterCluster->GetHadronicEnergy());
+            if (daughterClusterEnergy < m_energyCorrectionThreshold)
+                energyCorrection = daughterClusterEnergy - m_energyCorrectionThreshold;
+
+            float lowEnergyCorrection(0.f);
+            if (daughterClusterEnergy < m_lowEnergyCorrectionThreshold)
+            {
+                const unsigned int nHitLayers(pDaughterCluster->GetOrderedCaloHitList().size());
+                if (nHitLayers < m_lowEnergyCorrectionNHitLayers1)
+                    lowEnergyCorrection += m_lowEnergyCorrection1;
+                if (nHitLayers < m_lowEnergyCorrectionNHitLayers2)
+                    lowEnergyCorrection += m_lowEnergyCorrection2;
+                if (correctionLayer > m_lowEnergyCorrectionNHitLayers3)
+                    lowEnergyCorrection += m_lowEnergyCorrection3;
+            }
+
+            float angularCorrection(0.f);
+            const float radialDirectionCosine(pDaughterCluster->GetFitToAllHitsResult().IsFitSuccessful() ?
+                pDaughterCluster->GetFitToAllHitsResult().GetRadialDirectionCosine() : 0.f);
+            if (radialDirectionCosine < m_angularCorrectionOffset)
+                angularCorrection = m_angularCorrectionConstant + (radialDirectionCosine - m_angularCorrectionOffset) * m_angularCorrectionGradient;
+
+            float photonCorrection(0.f);
+            if (pDaughterCluster->PassPhotonId(pandora))
+            {
+                const float showerStart(pDaughterCluster->GetShowerProfileStart(pandora));
+                const float showerDiscrepancy(pDaughterCluster->GetShowerProfileDiscrepancy(pandora));
+
+                if (daughterClusterEnergy > m_photonCorrectionEnergy1 && showerStart < m_photonCorrectionShowerStart1)
+                    photonCorrection = m_photonCorrection1;
+
+                if (daughterClusterEnergy > m_photonCorrectionEnergy1 && showerStart < m_photonCorrectionShowerStart2)
+                    photonCorrection = m_photonCorrection2;
+
+                if (daughterClusterEnergy < m_photonCorrectionEnergy1 && showerStart < m_photonCorrectionShowerStart2)
+                    photonCorrection = m_photonCorrection3;
+
+                if (daughterClusterEnergy < m_photonCorrectionEnergy1 && showerStart < m_photonCorrectionShowerStart2 && showerDiscrepancy < m_photonCorrectionShowerDiscrepancy1)
+                    photonCorrection = m_photonCorrection4;
+
+                if (daughterClusterEnergy < m_photonCorrectionEnergy1 && showerStart > m_photonCorrectionShowerStart2)
+                    photonCorrection = m_photonCorrection5;
+
+                if (daughterClusterEnergy < m_photonCorrectionEnergy2 && (showerStart > m_photonCorrectionShowerStart2 || showerDiscrepancy > m_photonCorrectionShowerDiscrepancy2))
+                    photonCorrection = m_photonCorrection6;
+
+                if (daughterClusterEnergy < m_photonCorrectionEnergy3 && showerStart > m_photonCorrectionShowerStart2)
+                    photonCorrection = m_photonCorrection7;
+            }
+
+            CachedDaughterScoreProps &props(daughterProps[d]);
+            props.m_layerCorrection = layerCorrection;
+            props.m_angularCorrection = angularCorrection;
+            props.m_energyCorrection = energyCorrection;
+            props.m_photonCorrection = photonCorrection;
+            props.m_lowEnergyCorrection = lowEnergyCorrection;
+            hasDaughterProps[d] = 1U;
+        }
+        return daughterProps[d];
+    };
+
+    std::vector<float> scratchOldChi2;
+    std::vector<float> scratchNewChi2;
+    scratchOldChi2.reserve(32U);
+    scratchNewChi2.reserve(32U);
+
+    auto scoreDaughter = [&](const int d)
+    {
+        const std::vector<FastChargedContact> &cVec(contactsByDaughter[d]);
+        const std::size_t nC(cVec.size());
+        if ((0U == nC) || !alive[d] || !isValidDaughter[d])
+        {
+            dHasBest[d] = 0U;
+            return;
+        }
+
+        scratchOldChi2.resize(nC);
+        scratchNewChi2.resize(nC);
+
+        bool passesPreselection(false);
+        float totalTrackEnergy(0.f), totalClusterEnergy(0.f);
+        const float daughterClusterEnergy(getTrackCompEnergy(d));
+        const FastChargedContact *const cPtr(&cVec[0]);
+
+        for (std::size_t k = 0U; k < nC; ++k)
+        {
+            const float parentTrackEnergy(cPtr[k].m_parentTrackEnergy);
+            const float parentClusterEnergy(getTrackCompEnergy(cPtr[k].m_parentCid));
+
+            const float oldChi(ReclusterHelper::GetTrackClusterCompatibility(pandora, parentClusterEnergy, parentTrackEnergy));
+            const float newChi(ReclusterHelper::GetTrackClusterCompatibility(pandora, daughterClusterEnergy + parentClusterEnergy, parentTrackEnergy));
+
+            const float oldChi2(oldChi * oldChi);
+            const float newChi2(newChi * newChi);
+            scratchOldChi2[k] = oldChi2;
+            scratchNewChi2[k] = newChi2;
+
+            if ((newChi2 < m_maxChi2) || (newChi2 < oldChi2))
+                passesPreselection = true;
+
+            totalTrackEnergy += parentTrackEnergy;
+            totalClusterEnergy += parentClusterEnergy;
+        }
+
+        const float oldChiTotal(ReclusterHelper::GetTrackClusterCompatibility(pandora, totalClusterEnergy, totalTrackEnergy));
+        const float newChiTotal(ReclusterHelper::GetTrackClusterCompatibility(pandora, daughterClusterEnergy + totalClusterEnergy, totalTrackEnergy));
+
+        const float oldChi2Total(oldChiTotal * oldChiTotal);
+        const float newChi2Total(newChiTotal * newChiTotal);
+        const float globalDeltaChi2(oldChi2Total - newChi2Total);
+
+        if ((newChi2Total < m_maxGlobalChi2) || (newChi2Total < oldChi2Total))
+            passesPreselection = true;
+
+        if (!passesPreselection)
+        {
+            dHasBest[d] = 0U;
+            return;
+        }
+
+        const CachedDaughterScoreProps &dProps(ensureDaughterProps(d));
+        const float globalChi2Evidence(m_chi2Base + m_globalChi2Penalty - globalDeltaChi2);
+
+        float bestExcess(0.f);
+        float bestParentEnergy(0.f);
+        int bestParentCid(-1);
+        uint8_t found(0U);
+
+        for (std::size_t k = 0U; k < nC; ++k)
+        {
+            const float oldChi2(scratchOldChi2[k]);
+            const float newChi2(scratchNewChi2[k]);
+            const float chi2Evidence(m_chi2Base - (oldChi2 - newChi2));
+            const bool usingGlobalChi2(((newChi2 > oldChi2) && (newChi2 > m_maxGlobalChi2)) || (globalChi2Evidence < chi2Evidence));
+
+            const int pCid(cPtr[k].m_parentCid);
+            if (m_cachedIsLeaving[pCid] < 0)
+                m_cachedIsLeaving[pCid] = ClusterHelper::IsClusterLeavingDetector(clusters[pCid]) ? 1 : 0;
+            const float leavingCorrection((0 != m_cachedIsLeaving[pCid]) ? m_leavingCorrection : 0.f);
+
+            const float requiredEvidenceRaw(usingGlobalChi2 ?
+                globalChi2Evidence + dProps.m_layerCorrection + dProps.m_angularCorrection + dProps.m_energyCorrection + leavingCorrection + dProps.m_photonCorrection :
+                chi2Evidence + dProps.m_layerCorrection + dProps.m_angularCorrection + dProps.m_energyCorrection + leavingCorrection + dProps.m_photonCorrection + dProps.m_lowEnergyCorrection);
+            const float requiredEvidence(std::max(m_minRequiredEvidence, requiredEvidenceRaw));
+            const float excessEvidence(cPtr[k].m_totalEvidence - requiredEvidence);
+            const float parentEnergy(clusters[pCid]->GetHadronicEnergy());
+
+            if ((excessEvidence > bestExcess) || ((excessEvidence == bestExcess) && (parentEnergy > bestParentEnergy)))
+            {
+                bestExcess = excessEvidence;
+                bestParentEnergy = parentEnergy;
+                bestParentCid = pCid;
+                found = 1U;
+            }
+        }
+
+        dHasBest[d] = found;
+        if (found)
+        {
+            dBestExcess[d] = bestExcess;
+            dBestParentEnergy[d] = bestParentEnergy;
+            dBestParentCid[d] = bestParentCid;
         }
     };
 
     int passIdx(0);
     bool isFirstPass(true), shouldRecalculate(true);
 
-    ClusterSet affectedClusters;
-    ChargedClusterContactMap chargedClusterContactMap;
-
-    ChargedClusterContactVector scratchContacts;
-    std::vector<int> scratchCids;
-    ChargedClusterContactVector newContacts;
-    std::vector<int> newCids;
+    std::vector<FastChargedContact> scratchContacts;
+    std::vector<FastChargedContact> newContacts;
     std::vector<int> affectedCids;
+    affectedCids.reserve(256U);
+    std::vector<int> affectedStamp(nInit, 0);
 
     StatusCode finalStatus(STATUS_CODE_SUCCESS);
 
@@ -488,7 +1098,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     {
         ++passIdx;
         shouldRecalculate = false;
-        const Cluster *pBestParentCluster(NULL), *pBestDaughterCluster(NULL);
 
         if (isFirstPass)
         {
@@ -497,11 +1106,11 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 if (!isValidDaughter[d])
                     continue;
 
-                evalDaughterFull(d, scratchContacts, scratchCids);
+                evalDaughterFull(d, scratchContacts);
                 if (!scratchContacts.empty())
                 {
-                    chargedClusterContactMap[clusters[d]].swap(scratchContacts);
-                    daughterParentCids[d].swap(scratchCids);
+                    contactsByDaughter[d].swap(scratchContacts);
+                    scoreDaughter(d);
                 }
                 lastEvalPass[d] = passIdx;
             }
@@ -509,16 +1118,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         }
         else
         {
-            affectedCids.clear();
-            affectedCids.reserve(affectedClusters.size());
-            for (ClusterSet::const_iterator iter = affectedClusters.begin(), iterEnd = affectedClusters.end(); iter != iterEnd; ++iter)
-            {
-                std::unordered_map<const Cluster *, int>::const_iterator mapIt = m_ptrToCid.find(*iter);
-                if (m_ptrToCid.end() != mapIt)
-                    affectedCids.push_back(mapIt->second);
-            }
-            std::sort(affectedCids.begin(), affectedCids.end());
-
             ChargedClusterContact candidate(nullptr, nullptr, 0U, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
 
             for (std::size_t idxA = 0U, nA = affectedCids.size(); idxA < nA; ++idxA)
@@ -527,14 +1126,10 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 if (!alive[d])
                     continue;
 
-                const Cluster *const pDaughter(clusters[d]);
-                ChargedClusterContactMap::iterator existingIt = chargedClusterContactMap.find(pDaughter);
-
                 if (!isValidDaughter[d])
                 {
-                    if (chargedClusterContactMap.end() != existingIt)
-                        chargedClusterContactMap.erase(existingIt);
-                    daughterParentCids[d].clear();
+                    contactsByDaughter[d].clear();
+                    dHasBest[d] = 0U;
                     lastEvalPass[d] = 0;
                     continue;
                 }
@@ -544,29 +1139,19 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 {
                     if (parentTableDirty)
                     {
-                        parentTable.Rebuild(nInit, alive, isValidParent, geoms);
+                        parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
                         parentTableDirty = false;
                     }
 
-                    evalDaughterFull(d, scratchContacts, scratchCids);
-                    if (scratchContacts.empty())
-                    {
-                        if (chargedClusterContactMap.end() != existingIt)
-                            chargedClusterContactMap.erase(existingIt);
-                        daughterParentCids[d].clear();
-                    }
-                    else
-                    {
-                        chargedClusterContactMap[pDaughter].swap(scratchContacts);
-                        daughterParentCids[d].swap(scratchCids);
-                    }
+                    evalDaughterFull(d, scratchContacts);
+                    contactsByDaughter[d].swap(scratchContacts);
+                    scoreDaughter(d);
                     lastEvalPass[d] = passIdx;
                     continue;
                 }
 
                 // Incremental evaluation against dirty parents modified at pass >= last
                 newContacts.clear();
-                newCids.clear();
                 const FastClusterGeom &dGeom(geoms[d]);
 
                 for (std::size_t mIdx = 0U, nMod = modifiedCids.size(); mIdx < nMod; ++mIdx)
@@ -588,38 +1173,39 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                     if ((centreSep - dGeom.m_sphereRadius - pGeom.m_sphereRadius) > maxCut)
                         continue;
 
-                    if (!EvaluateChargedGates3To5(pandora, dGeom, hasDaughterZ[d], daughterZ[d], pGeom, parentTracks[q],
-                            bField, m_contactParameters, close1Sq, close2Sq, maxCut, candidate))
+                    bool alreadyPassedCuts(false);
+                    if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, hasDaughterZ[d], daughterZ[d],
+                            pGeom, parentTracks[q], bField, m_contactParameters,
+                            close1Sq, close2Sq, maxCut, aabbDistSq, centreSep, gateCuts, candidate, alreadyPassedCuts))
                     {
                         continue;
                     }
 
-                    if (this->PassesClusterContactCuts(candidate))
+                    if (alreadyPassedCuts || this->PassesClusterContactCuts(candidate))
                     {
-                        newContacts.push_back(candidate);
-                        newCids.push_back(q);
+                        newContacts.push_back(FastChargedContact{
+                            q,
+                            candidate.GetParentTrackEnergy(),
+                            this->GetTotalEvidenceForMerge(candidate)
+                        });
                     }
                 }
 
                 // Merge kept old contacts (alive && lastModifiedPass < last) with newContacts in ascending cid order
-                scratchContacts.clear();
-                scratchCids.clear();
-
-                if (chargedClusterContactMap.end() != existingIt)
+                std::vector<FastChargedContact> &oldContacts(contactsByDaughter[d]);
+                if (!oldContacts.empty())
                 {
-                    const ChargedClusterContactVector &oldContacts(existingIt->second);
-                    const std::vector<int> &oldCids(daughterParentCids[d]);
-                    const std::size_t nOld(oldCids.size());
-                    const std::size_t nNew(newCids.size());
+                    scratchContacts.clear();
+                    const std::size_t nOld(oldContacts.size());
+                    const std::size_t nNew(newContacts.size());
                     scratchContacts.reserve(nOld + nNew);
-                    scratchCids.reserve(nOld + nNew);
 
                     std::size_t iOld(0U), iNew(0U);
                     while ((iOld < nOld) || (iNew < nNew))
                     {
                         while (iOld < nOld)
                         {
-                            const int oldQ(oldCids[iOld]);
+                            const int oldQ(oldContacts[iOld].m_parentCid);
                             if (alive[oldQ] && (lastModifiedPass[oldQ] < last))
                                 break;
                             ++iOld;
@@ -627,76 +1213,120 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
 
                         if ((iOld < nOld) && (iNew < nNew))
                         {
-                            if (oldCids[iOld] < newCids[iNew])
+                            if (oldContacts[iOld].m_parentCid < newContacts[iNew].m_parentCid)
                             {
                                 scratchContacts.push_back(oldContacts[iOld]);
-                                scratchCids.push_back(oldCids[iOld]);
                                 ++iOld;
                             }
                             else
                             {
                                 scratchContacts.push_back(newContacts[iNew]);
-                                scratchCids.push_back(newCids[iNew]);
                                 ++iNew;
                             }
                         }
                         else if (iOld < nOld)
                         {
                             scratchContacts.push_back(oldContacts[iOld]);
-                            scratchCids.push_back(oldCids[iOld]);
                             ++iOld;
                         }
                         else if (iNew < nNew)
                         {
                             scratchContacts.push_back(newContacts[iNew]);
-                            scratchCids.push_back(newCids[iNew]);
                             ++iNew;
                         }
                     }
 
-                    if (scratchContacts.empty())
-                    {
-                        chargedClusterContactMap.erase(existingIt);
-                        daughterParentCids[d].clear();
-                    }
-                    else
-                    {
-                        existingIt->second.swap(scratchContacts);
-                        daughterParentCids[d].swap(scratchCids);
-                    }
+                    oldContacts.swap(scratchContacts);
                 }
                 else if (!newContacts.empty())
                 {
-                    chargedClusterContactMap[pDaughter].swap(newContacts);
-                    daughterParentCids[d].swap(newCids);
+                    oldContacts.swap(newContacts);
                 }
 
+                scoreDaughter(d);
                 lastEvalPass[d] = passIdx;
             }
         }
 
-        finalStatus = this->GetClusterMergingCandidates(chargedClusterContactMap, pBestParentCluster, pBestDaughterCluster);
-        if (STATUS_CODE_SUCCESS != finalStatus)
-            break;
+        // Tournament across sortedDaughterCids in exact NHits order
+        float highestExcessEvidence(0.f);
+        float highestEvidenceParentEnergy(0.f);
+        int bestParentCid(-1);
+        int bestDaughterCid(-1);
 
-        if ((NULL != pBestParentCluster) && (NULL != pBestDaughterCluster))
+        for (std::size_t sIdx = 0U, nSD = sortedDaughterCids.size(); sIdx < nSD; ++sIdx)
         {
-            finalStatus = this->GetAffectedClusters(chargedClusterContactMap, pBestParentCluster, pBestDaughterCluster, affectedClusters);
-            if (STATUS_CODE_SUCCESS != finalStatus)
-                break;
+            const int d(sortedDaughterCids[sIdx]);
+            if (!dHasBest[d])
+                continue;
 
-            chargedClusterContactMap.erase(chargedClusterContactMap.find(pBestDaughterCluster));
+            const float excess(dBestExcess[d]);
+            const float parentE(dBestParentEnergy[d]);
+            if ((excess > highestExcessEvidence) || ((excess == highestExcessEvidence) && (parentE > highestEvidenceParentEnergy)))
+            {
+                highestExcessEvidence = excess;
+                highestEvidenceParentEnergy = parentE;
+                bestDaughterCid = d;
+                bestParentCid = dBestParentCid[d];
+            }
+        }
+
+        if ((bestParentCid >= 0) && (bestDaughterCid >= 0))
+        {
+            // Build affectedCids matching GetAffectedClusters bit-for-bit
+            affectedCids.clear();
+            const std::vector<FastChargedContact> &delContacts(contactsByDaughter[bestDaughterCid]);
+            for (std::size_t k = 0U, nK = delContacts.size(); k < nK; ++k)
+            {
+                const int pCid(delContacts[k].m_parentCid);
+                if (affectedStamp[pCid] != passIdx)
+                {
+                    affectedStamp[pCid] = passIdx;
+                    affectedCids.push_back(pCid);
+                }
+            }
+
+            for (std::size_t sIdx = 0U, nSD = sortedDaughterCids.size(); sIdx < nSD; ++sIdx)
+            {
+                const int d(sortedDaughterCids[sIdx]);
+                if ((d == bestDaughterCid) || !alive[d])
+                    continue;
+
+                const std::vector<FastChargedContact> &cVec(contactsByDaughter[d]);
+                if (cVec.empty())
+                    continue;
+
+                const FastChargedContact *const cPtr(&cVec[0]);
+                const std::size_t nC(cVec.size());
+                for (std::size_t k = 0U; k < nC; ++k)
+                {
+                    const int pCid(cPtr[k].m_parentCid);
+                    if ((pCid == bestParentCid) || (pCid == bestDaughterCid))
+                    {
+                        if (affectedStamp[d] != passIdx)
+                        {
+                            affectedStamp[d] = passIdx;
+                            affectedCids.push_back(d);
+                        }
+                        break;
+                    }
+                }
+            }
+            std::sort(affectedCids.begin(), affectedCids.end());
+
+            contactsByDaughter[bestDaughterCid].clear();
+            dHasBest[bestDaughterCid] = 0U;
+            alive[bestDaughterCid] = 0U;
             shouldRecalculate = true;
 
-            const int bestParentCid(m_ptrToCid.at(pBestParentCluster));
-            const int bestDaughterCid(m_ptrToCid.at(pBestDaughterCluster));
-            daughterParentCids[bestDaughterCid].clear();
-            alive[bestDaughterCid] = 0U;
+            const Cluster *const pBestParentCluster(clusters[bestParentCid]);
+            const Cluster *const pBestDaughterCluster(clusters[bestDaughterCid]);
 
             finalStatus = PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pBestDaughterCluster);
             if (STATUS_CODE_SUCCESS != finalStatus)
                 break;
 
+            const bool wasValidD(0U != isValidDaughter[bestParentCid]);
             const bool isNonLepton(!pParticleId->IsMuon(pBestParentCluster) && !pParticleId->IsElectron(pBestParentCluster));
             const bool hasTracks(!pBestParentCluster->GetAssociatedTrackList().empty());
             const bool validP(isNonLepton && hasTracks);
@@ -707,8 +1337,25 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
             isValidParent[bestParentCid] = validP ? 1U : 0U;
             isValidDaughter[bestParentCid] = validD ? 1U : 0U;
             hasDaughterZ[bestParentCid] = 0U;
-            m_cachedCorrectionLayer[bestParentCid] = -1;
+            hasTrackCompE[bestParentCid] = 0U;
+            hasDaughterProps[bestParentCid] = 0U;
             m_cachedIsLeaving[bestParentCid] = -1;
+
+            if (wasValidD)
+            {
+                std::vector<int>::iterator it = std::find(sortedDaughterCids.begin(), sortedDaughterCids.end(), bestParentCid);
+                if (sortedDaughterCids.end() != it)
+                    sortedDaughterCids.erase(it);
+            }
+            if (validD)
+            {
+                std::vector<int>::iterator pos = std::lower_bound(sortedDaughterCids.begin(), sortedDaughterCids.end(), bestParentCid, daughterOrderLess);
+                sortedDaughterCids.insert(pos, bestParentCid);
+            }
+            else
+            {
+                dHasBest[bestParentCid] = 0U;
+            }
 
             if (validP || validD)
                 geoms[bestParentCid].Build(pBestParentCluster);
@@ -723,8 +1370,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         }
     }
 
-    m_ptrToCid.clear();
-    m_cachedCorrectionLayer.clear();
     m_cachedIsLeaving.clear();
 
     return finalStatus;

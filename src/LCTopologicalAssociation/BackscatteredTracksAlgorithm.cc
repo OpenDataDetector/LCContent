@@ -9,20 +9,78 @@
 #include "Pandora/AlgorithmHeaders.h"
 
 #include "LCHelpers/ClusterHelper.h"
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/SortingHelper.h"
 
 #include "LCTopologicalAssociation/BackscatteredTracksAlgorithm.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
-#include <utility>
 #include <vector>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    inline float GetFitDistanceToClosestHitFast(const CartesianVector &fitIntercept, const CartesianVector &fitDirection,
+        const FastClusterGeom &pGeom, const unsigned int startLayer, const unsigned int endLayer)
+    {
+        if (startLayer > endLayer)
+            throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
+
+        const std::size_t nL(pGeom.m_layers.size());
+        if (0U == nL)
+            return std::numeric_limits<float>::max();
+
+        const FastLayerSpan *const layers(&pGeom.m_layers[0]);
+        std::size_t lo(0U), hi(nL);
+        while (lo < hi)
+        {
+            const std::size_t mid(lo + ((hi - lo) >> 1U));
+            if (layers[mid].m_pseudoLayer < startLayer)
+                lo = mid + 1U;
+            else
+                hi = mid;
+        }
+
+        if ((lo >= nL) || (layers[lo].m_pseudoLayer > endLayer))
+            return std::numeric_limits<float>::max();
+
+        const float *const lx(&pGeom.m_lx[0]);
+        const float *const ly(&pGeom.m_ly[0]);
+        const float *const lz(&pGeom.m_lz[0]);
+
+        bool distanceFound(false);
+        float minDistanceSquared(std::numeric_limits<float>::max());
+
+        for (std::size_t idx = lo; (idx < nL) && (layers[idx].m_pseudoLayer <= endLayer); ++idx)
+        {
+            const unsigned int endHit(layers[idx].m_start + layers[idx].m_count);
+            for (unsigned int h = layers[idx].m_start; h < endHit; ++h)
+            {
+                const CartesianVector interceptDifference(CartesianVector(lx[h], ly[h], lz[h]) - fitIntercept);
+                const float distanceSquared(interceptDifference.GetCrossProduct(fitDirection).GetMagnitudeSquared());
+
+                if (distanceSquared < minDistanceSquared)
+                {
+                    minDistanceSquared = distanceSquared;
+                    distanceFound = true;
+                }
+            }
+        }
+
+        return distanceFound ? std::sqrt(minDistanceSquared) : std::numeric_limits<float>::max();
+    }
+} // anonymous namespace
 
 BackscatteredTracksAlgorithm::BackscatteredTracksAlgorithm() :
     m_canMergeMinMipFraction(0.7f),
@@ -58,8 +116,8 @@ StatusCode BackscatteredTracksAlgorithm::Run()
 
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    std::vector<std::pair<CartesianVector, float> > spheres;
-    spheres.reserve(nClusters);
+    std::vector<FastClusterGeom> geoms(nClusters);
+    std::vector<uint8_t> hasGeom(nClusters, 0u);
     std::vector<unsigned int> innerLayers(nClusters, 0u);
     std::vector<unsigned int> outerLayers(nClusters, 0u);
     std::vector<uint8_t> canMerge(nClusters, 1u);
@@ -67,12 +125,19 @@ StatusCode BackscatteredTracksAlgorithm::Run()
     for (size_t k = 0; k < nClusters; ++k)
     {
         const Cluster *const pClu(clusterVector[k]);
-        float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
-        spheres.push_back(std::make_pair(centre, radius));
         innerLayers[k] = pClu->GetInnerPseudoLayer();
         outerLayers[k] = pClu->GetOuterPseudoLayer();
     }
+
+    auto ensureGeom = [&](const size_t idx) -> const FastClusterGeom &
+    {
+        if (!hasGeom[idx])
+        {
+            geoms[idx].Build(clusterVector[idx], false);
+            hasGeom[idx] = 1u;
+        }
+        return geoms[idx];
+    };
 
     for (size_t i = 0; i < nClusters; ++i)
     {
@@ -97,7 +162,6 @@ StatusCode BackscatteredTracksAlgorithm::Run()
 
         const CartesianVector &fitIntercept(daughterClusterFitResult.GetIntercept());
         const CartesianVector &fitDirection(daughterClusterFitResult.GetDirection());
-        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
 
         int bestParentIdx(-1);
         float bestParentClusterEnergy(0.f);
@@ -116,16 +180,29 @@ StatusCode BackscatteredTracksAlgorithm::Run()
             if ((outerLayers[j] <= daughterOuterLayer) || (innerLayers[j] >= daughterOuterLayer))
                 continue;
 
-            const std::pair<CartesianVector, float> &parentSphere(spheres[j]);
+            const FastClusterGeom &parentGeom(ensureGeom(j));
 
             // Cylinder prune around daughter fit line
-            const float maxCylDist(minFitDistanceToClosestHit + parentSphere.second * 1.0001f + 1e-2f);
-            if ((parentSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
+            const float maxCylDist(minFitDistanceToClosestHit + parentGeom.m_sphereRadius * 1.0001f + 1e-2f);
+            if ((parentGeom.m_sphereCentre - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
                 continue;
 
+            // Fast contiguous 5-layer fit-to-hit check BEFORE expensive O(L_P * L_common) centroid scan
+            const float fitDistanceToClosestHit(GetFitDistanceToClosestHitFast(fitIntercept, fitDirection, parentGeom,
+                fitProjectionInnerLayer, fitProjectionOuterLayer));
+
+            if (fitDistanceToClosestHit > minFitDistanceToClosestHit)
+                continue;
+
+            const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
+            if ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && !(parentClusterEnergy > bestParentClusterEnergy))
+                continue;
+
+            const FastClusterGeom &daughterGeom(ensureGeom(i));
+
             // Squared bounding-sphere prune for centroid distance
-            const float maxCentDist(m_maxCentroidDistance + daughterSphere.second + parentSphere.second + 1e-2f);
-            if (daughterSphere.first.GetDistanceSquared(parentSphere.first) > (maxCentDist * maxCentDist))
+            const float maxCentDist(m_maxCentroidDistance + daughterGeom.m_sphereRadius + parentGeom.m_sphereRadius + 1e-2f);
+            if (daughterGeom.m_sphereCentre.GetDistanceSquared(parentGeom.m_sphereCentre) > (maxCentDist * maxCentDist))
                 continue;
 
             float centroidDistance(std::numeric_limits<float>::max());
@@ -135,18 +212,9 @@ StatusCode BackscatteredTracksAlgorithm::Run()
             if (centroidDistance > m_maxCentroidDistance)
                 continue;
 
-            const float fitDistanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(daughterClusterFitResult, pParentCluster,
-                fitProjectionInnerLayer, fitProjectionOuterLayer));
-
-            const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
-
-            if ((fitDistanceToClosestHit < minFitDistanceToClosestHit) ||
-                ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && (parentClusterEnergy > bestParentClusterEnergy)))
-            {
-                minFitDistanceToClosestHit = fitDistanceToClosestHit;
-                bestParentIdx = static_cast<int>(j);
-                bestParentClusterEnergy = parentClusterEnergy;
-            }
+            minFitDistanceToClosestHit = fitDistanceToClosestHit;
+            bestParentIdx = static_cast<int>(j);
+            bestParentClusterEnergy = parentClusterEnergy;
         }
 
         if (bestParentIdx >= 0)
@@ -155,9 +223,7 @@ StatusCode BackscatteredTracksAlgorithm::Run()
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             clusterVector[i] = NULL;
 
-            float updatedRadius(0.f);
-            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            hasGeom[bestParentIdx] = 0u;
             innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
             outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();
             canMerge[bestParentIdx] = ClusterHelper::CanMergeCluster(this->GetPandora(), pBestParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms) ? 1u : 0u;

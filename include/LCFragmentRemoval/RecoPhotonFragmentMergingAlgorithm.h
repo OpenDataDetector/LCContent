@@ -27,6 +27,9 @@ private:
     pandora::StatusCode GetAffectedClusterList(const pandora::ClusterList *&pClusterList) const;
     bool GetPhotonPhotonMergingFlag(const Parameters &parameters) const;
     bool GetPhotonNeutralMergingFlag(const Parameters &parameters) const;
+    float GetMaxHitSeparationCut(const bool isPhotonPhoton, const Parameters &parameters) const;
+    bool EvaluateMergingWithoutPeaks(const bool isPhotonPhoton, const Parameters &parameters,
+        const float maxPossiblePeakEnergySum, bool &mergeDecision) const;
     pandora::StatusCode DeleteClusters(const pandora::ClusterVector &photonClusterVec, const pandora::ClusterVector &neutralClusterVec,
         const pandora::ClusterVector &unusedClusterVec) const;
 
