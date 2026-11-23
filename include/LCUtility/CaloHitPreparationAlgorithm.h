@@ -47,9 +47,9 @@ private:
     /**
      *  @brief  Initialize per-layer 3D kd-trees of the input hits to the preparation alg.
      * 
-     *  @param  orderedCaloHitList -- the pseudolayer-ordered calorimeter hit list
+     *  @param  hitsByLayer -- the pseudolayer-partitioned calorimeter hit vectors
      */
-    void InitializeKDTree(const pandora::OrderedCaloHitList &orderedCaloHitList);
+    void InitializeKDTree(const std::vector<pandora::CaloHitVector> &hitsByLayer);
 
     /**
      *  @brief  Calculate calo hit properties for a particular calo hit, through comparison with an ordered list of other hits.

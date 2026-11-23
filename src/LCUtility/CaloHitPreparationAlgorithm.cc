@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 using namespace pandora;
 
@@ -53,16 +54,48 @@ StatusCode CaloHitPreparationAlgorithm::Run()
         const CaloHitList *pCaloHitList(NULL);
         PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pCaloHitList));
 
-        OrderedCaloHitList orderedCaloHitList;
-        PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, orderedCaloHitList.Add(*pCaloHitList));
-
-        this->InitializeKDTree(orderedCaloHitList);
-
-        for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+        if (!pCaloHitList->empty())
         {
-            for (CaloHitList::iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
+            unsigned int maxLayer(0u);
+            size_t totalHits(0u);
+            for (const CaloHit *const pCaloHit : *pCaloHitList)
             {
-                this->CalculateCaloHitProperties(*hitIter);
+                const unsigned int pl(pCaloHit->GetPseudoLayer());
+                if (pl > maxLayer)
+                    maxLayer = pl;
+                ++totalHits;
+            }
+
+            std::vector<unsigned int> layerCounts(maxLayer + 1u, 0u);
+            for (const CaloHit *const pCaloHit : *pCaloHitList)
+                ++layerCounts[pCaloHit->GetPseudoLayer()];
+
+            std::vector<CaloHitVector> hitsByLayer(maxLayer + 1u);
+            for (unsigned int pl = 0u; pl <= maxLayer; ++pl)
+            {
+                if (layerCounts[pl] > 0u)
+                    hitsByLayer[pl].reserve(layerCounts[pl]);
+            }
+
+            std::unordered_set<const CaloHit *> seenHits;
+            seenHits.reserve(totalHits);
+            for (const CaloHit *const pCaloHit : *pCaloHitList)
+            {
+                if (!seenHits.insert(pCaloHit).second)
+                    throw StatusCodeException(STATUS_CODE_ALREADY_PRESENT);
+                hitsByLayer[pCaloHit->GetPseudoLayer()].push_back(pCaloHit);
+            }
+            std::unordered_set<const CaloHit *>().swap(seenHits);
+
+            this->InitializeKDTree(hitsByLayer);
+
+            for (unsigned int pl = 0u; pl <= maxLayer; ++pl)
+            {
+                const CaloHitVector &vec(hitsByLayer[pl]);
+                for (size_t i = 0u, n = vec.size(); i < n; ++i)
+                {
+                    this->CalculateCaloHitProperties(vec[i]);
+                }
             }
         }
 
@@ -80,23 +113,48 @@ StatusCode CaloHitPreparationAlgorithm::Run()
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void CaloHitPreparationAlgorithm::InitializeKDTree(const OrderedCaloHitList &orderedCaloHitList)
+void CaloHitPreparationAlgorithm::InitializeKDTree(const std::vector<CaloHitVector> &hitsByLayer)
 {
     std::vector<HitKDTree3D>().swap(m_layerKdTrees);
 
-    if (orderedCaloHitList.empty())
+    if (hitsByLayer.empty())
         return;
 
-    const unsigned int maxLayer(orderedCaloHitList.rbegin()->first);
-    m_layerKdTrees.resize(maxLayer + 1u);
+    m_layerKdTrees.resize(hitsByLayer.size());
 
     std::vector<HitKDNode3D> layerNodes;
 
-    for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
+    for (size_t pl = 0u; pl < hitsByLayer.size(); ++pl)
     {
+        const CaloHitVector &vec(hitsByLayer[pl]);
+        if (vec.empty())
+            continue;
         layerNodes.clear();
-        const KDTreeCube layerBounds(fill_and_bound_3d_kd_tree(*(iter->second), layerNodes));
-        m_layerKdTrees[iter->first].build(layerNodes, layerBounds);
+        layerNodes.reserve(vec.size());
+        float minX(0.f), minY(0.f), minZ(0.f), maxX(0.f), maxY(0.f), maxZ(0.f);
+        for (size_t i = 0u, n = vec.size(); i < n; ++i)
+        {
+            const CaloHit *const pHit(vec[i]);
+            const CartesianVector &pos(pHit->GetPositionVector());
+            layerNodes.emplace_back(pHit, pos.GetX(), pos.GetY(), pos.GetZ());
+            if (0u == i)
+            {
+                minX = maxX = pos.GetX();
+                minY = maxY = pos.GetY();
+                minZ = maxZ = pos.GetZ();
+            }
+            else
+            {
+                minX = std::min(pos.GetX(), minX);
+                minY = std::min(pos.GetY(), minY);
+                minZ = std::min(pos.GetZ(), minZ);
+                maxX = std::max(pos.GetX(), maxX);
+                maxY = std::max(pos.GetY(), maxY);
+                maxZ = std::max(pos.GetZ(), maxZ);
+            }
+        }
+        const KDTreeCube layerBounds(minX, maxX, minY, maxY, minZ, maxZ);
+        m_layerKdTrees[pl].build(layerNodes, layerBounds);
     }
 }
 
@@ -109,53 +167,55 @@ void CaloHitPreparationAlgorithm::CalculateCaloHitProperties(const CaloHit *cons
     const unsigned int isolationMaxLayer(pseudoLayer + m_isolationNLayers);
     const unsigned int isolationMinLayer((pseudoLayer < m_isolationNLayers) ? 0 : pseudoLayer - m_isolationNLayers);
 
-    // Initialize variables
+    // Possible mip flag on hit's own pseudolayer (executed before m_isIsolated AlterMetadata, matching stock order)
+    if ((pseudoLayer < m_layerKdTrees.size()) && !m_layerKdTrees[pseudoLayer].empty())
+    {
+        if (MUON == pCaloHit->GetHitType())
+        {
+            PandoraContentApi::CaloHit::Metadata metadata;
+            metadata.m_isPossibleMip = true;
+            PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::CaloHit::AlterMetadata(*this, pCaloHit, metadata));
+        }
+        else
+        {
+            const CartesianVector &positionVector(pCaloHit->GetPositionVector());
+            const float x(positionVector.GetX());
+            const float y(positionVector.GetY());
+            const float angularCorrection((BARREL == pCaloHit->GetHitRegion()) ?
+                positionVector.GetMagnitude() / std::sqrt(x * x + y * y) :
+                positionVector.GetMagnitude() / std::fabs(positionVector.GetZ()));
+
+            if ((pCaloHit->GetMipEquivalentEnergy() <= (m_mipLikeMipCut * angularCorrection) || pCaloHit->IsDigital()) &&
+                (m_mipMaxNearbyHits >= this->MipCountNearbyHits(pseudoLayer, pCaloHit)))
+            {
+                PandoraContentApi::CaloHit::Metadata metadata;
+                metadata.m_isPossibleMip = true;
+                PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::CaloHit::AlterMetadata(*this, pCaloHit, metadata));
+            }
+        }
+    }
+
+    // IsIsolated flag: probe hit's own pseudolayer first, then outward +/-1, +/-2, ... for fastest early exit
     bool isIsolated = true;
     unsigned int isolationNearbyHits = 0;
 
-    // Loop over adjacent pseudolayers
-    for (unsigned int iPseudoLayer = isolationMinLayer; iPseudoLayer <= isolationMaxLayer; ++iPseudoLayer)
+    auto probeIsolationLayer = [&](unsigned int iPseudoLayer)
     {
-        if ((iPseudoLayer >= m_layerKdTrees.size()) || m_layerKdTrees[iPseudoLayer].empty())
-            continue;
+        if (!isIsolated || (iPseudoLayer >= m_layerKdTrees.size()) || m_layerKdTrees[iPseudoLayer].empty())
+            return;
+        const unsigned int maxNeeded((m_isolationMaxNearbyHits > isolationNearbyHits) ? (m_isolationMaxNearbyHits - isolationNearbyHits) : 0u);
+        if (maxNeeded > 0u)
+            isolationNearbyHits += this->IsolationCountNearbyHits(iPseudoLayer, pCaloHit, maxNeeded);
+        isIsolated = isolationNearbyHits < m_isolationMaxNearbyHits;
+    };
 
-        // IsIsolated flag
-        if (isIsolated && (isolationMinLayer <= iPseudoLayer) && (isolationMaxLayer >= iPseudoLayer))
-        {
-            const unsigned int maxNeeded((m_isolationMaxNearbyHits > isolationNearbyHits) ? (m_isolationMaxNearbyHits - isolationNearbyHits) : 0u);
-            if (maxNeeded > 0u)
-                isolationNearbyHits += this->IsolationCountNearbyHits(iPseudoLayer, pCaloHit, maxNeeded);
-            isIsolated = isolationNearbyHits < m_isolationMaxNearbyHits;
-        }
-
-        // Possible mip flag
-        if (pseudoLayer == iPseudoLayer)
-        {
-            if (MUON == pCaloHit->GetHitType())
-            {
-                PandoraContentApi::CaloHit::Metadata metadata;
-                metadata.m_isPossibleMip = true;
-                PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::CaloHit::AlterMetadata(*this, pCaloHit, metadata));
-                continue;
-            }
-
-            const CartesianVector &positionVector(pCaloHit->GetPositionVector());
-
-            const float x(positionVector.GetX());
-            const float y(positionVector.GetY());
-
-            const float angularCorrection( (BARREL == pCaloHit->GetHitRegion()) ?
-                positionVector.GetMagnitude() / std::sqrt(x * x + y * y) :
-                positionVector.GetMagnitude() / std::fabs(positionVector.GetZ()) );
-
-            if ((pCaloHit->GetMipEquivalentEnergy() <= (m_mipLikeMipCut * angularCorrection) || pCaloHit->IsDigital()) &&
-                (m_mipMaxNearbyHits >= this->MipCountNearbyHits(iPseudoLayer, pCaloHit)))
-            {
-                PandoraContentApi::CaloHit::Metadata metadata;
-                metadata.m_isPossibleMip = true;
-                PANDORA_THROW_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::CaloHit::AlterMetadata(*this, pCaloHit, metadata));
-            }
-        }
+    probeIsolationLayer(pseudoLayer);
+    for (unsigned int d = 1u; isIsolated && (d <= m_isolationNLayers); ++d)
+    {
+        if (pseudoLayer + d <= isolationMaxLayer)
+            probeIsolationLayer(pseudoLayer + d);
+        if (isIsolated && (pseudoLayer >= d) && (pseudoLayer - d >= isolationMinLayer))
+            probeIsolationLayer(pseudoLayer - d);
     }
 
     if (isIsolated)
@@ -195,11 +255,11 @@ unsigned int CaloHitPreparationAlgorithm::IsolationCountNearbyHits(unsigned int 
 
     m_layerKdTrees[searchLayer].searchUntil(searchRegionHits, [&](const HitKDNode3D &node) -> bool
     {
-        const CaloHit *const pOtherHit(node.data);
-        if (pCaloHit == pOtherHit)
+        if (pCaloHit == node.data)
             return true;
 
-        const CartesianVector positionDifference(positionVector - pOtherHit->GetPositionVector());
+        const CartesianVector otherPos(node.dims[0], node.dims[1], node.dims[2]);
+        const CartesianVector positionDifference(positionVector - otherPos);
         const CartesianVector crossProduct(positionVector.GetCrossProduct(positionDifference));
 
         if (positionDifference.GetMagnitudeSquared() > m_isolationCaloHitMaxSeparation2)
@@ -240,11 +300,11 @@ unsigned int CaloHitPreparationAlgorithm::MipCountNearbyHits(unsigned int search
 
     m_layerKdTrees[searchLayer].searchUntil(searchRegionHits, [&](const HitKDNode3D &node) -> bool
     {
-        const CaloHit *const pOtherHit(node.data);
-        if (pCaloHit == pOtherHit)
+        if (pCaloHit == node.data)
             return true;
 
-        const CartesianVector positionDifference(positionVector - pOtherHit->GetPositionVector());
+        const CartesianVector otherPos(node.dims[0], node.dims[1], node.dims[2]);
+        const CartesianVector positionDifference(positionVector - otherPos);
 
         if (positionDifference.GetMagnitudeSquared() > maxSep2)
             return true;
