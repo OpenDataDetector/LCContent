@@ -718,7 +718,6 @@ StatusCode ConeClusteringAlgorithm::Run()
                 {
                     seenStamp[ucid] = curStamp;
                     const LayerSpan &ls(st.layerSpans.back());
-                    const float ldx(ls.maxX - ls.minX), ldy(ls.maxY - ls.minY), ldz(ls.maxZ - ls.minZ);
                     SpanLeaf lf;
                     lf.cid = ucid;
                     lf.flags = 0u;
@@ -727,7 +726,7 @@ StatusCode ConeClusteringAlgorithm::Run()
                     lf.maxX = ls.maxX; lf.maxY = ls.maxY; lf.maxZ = ls.maxZ;
                     lf.u1x = 0.f; lf.u1y = 0.f; lf.u1z = 0.f;
                     lf.u2x = 0.f; lf.u2y = 0.f; lf.u2z = 0.f;
-                    lf.pad = (ls.count > 1u) ? (0.5f * std::sqrt(ldx * ldx + ldy * ldy + ldz * ldz) * 1.0002f + 0.05f) : 0.f;
+                    lf.pad = 0.f;
                     spanIdx.leaves.push_back(lf);
                 }
 
@@ -928,7 +927,125 @@ void ConeClusteringAlgorithm::UpdateClusterFitResults(ClusterStatePool &clusterS
 
                     if (!buildFailed)
                     {
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+                        std::sort(fitPoints.begin(), fitPoints.end());
+                        const unsigned int nFitPts(static_cast<unsigned int>(fitPoints.size()));
+                        if (nFitPts >= 2u)
+                        {
+                            try
+                            {
+                                st.fitResult.Reset();
+                                float sumPosX(0.f), sumPosY(0.f), sumPosZ(0.f);
+                                float sumNrmX(0.f), sumNrmY(0.f), sumNrmZ(0.f);
+                                const ClusterFitPoint *const pts(fitPoints.data());
+                                for (unsigned int pi = 0u; pi < nFitPts; ++pi)
+                                {
+                                    const CartesianVector &p(pts[pi].GetPosition());
+                                    const CartesianVector &n(pts[pi].GetCellNormalVector());
+                                    sumPosX += p.GetX(); sumPosY += p.GetY(); sumPosZ += p.GetZ();
+                                    sumNrmX += n.GetX(); sumNrmY += n.GetY(); sumNrmZ += n.GetZ();
+                                }
+                                const float invNFit(1.f / static_cast<float>(nFitPts));
+                                const CartesianVector centralPos(sumPosX * invNFit, sumPosY * invNFit, sumPosZ * invNFit);
+                                const CartesianVector centralDir(CartesianVector(sumNrmX, sumNrmY, sumNrmZ).GetUnitVector());
+                                const CartesianVector chosenAxis(0.f, 0.f, 1.f);
+                                const double cosTheta(centralDir.GetCosOpeningAngle(chosenAxis));
+                                const double sinTheta(std::sqrt(std::max(0., 1. - cosTheta * cosTheta)));
+                                const CartesianVector rotAxis((std::fabs(cosTheta) > 0.99) ? CartesianVector(1.f, 0.f, 0.f) :
+                                    centralDir.GetCrossProduct(chosenAxis).GetUnitVector());
+                                const double rx(rotAxis.GetX()), ry(rotAxis.GetY()), rz(rotAxis.GetZ());
+                                const double omc(1. - cosTheta);
+                                const double m00(cosTheta + rx * rx * omc), m01(rx * ry * omc - rz * sinTheta), m02(rx * rz * omc + ry * sinTheta);
+                                const double m10(ry * rx * omc + rz * sinTheta), m11(cosTheta + ry * ry * omc), m12(ry * rz * omc - rx * sinTheta);
+                                const double m20(rz * rx * omc - ry * sinTheta), m21(rz * ry * omc + rx * sinTheta), m22(cosTheta + rz * rz * omc);
+                                const float cpx(centralPos.GetX()), cpy(centralPos.GetY()), cpz(centralPos.GetZ());
+
+                                double sumP(0.), sumQ(0.), sumR(0.), sumPR(0.), sumQR(0.), sumRR(0.);
+                                for (unsigned int pi = 0u; pi < nFitPts; ++pi)
+                                {
+                                    const CartesianVector &pos(pts[pi].GetPosition());
+                                    const double dx(pos.GetX() - cpx), dy(pos.GetY() - cpy), dz(pos.GetZ() - cpz);
+                                    const double p(m00 * dx + m01 * dy + m02 * dz);
+                                    const double q(m10 * dx + m11 * dy + m12 * dz);
+                                    const double r(m20 * dx + m21 * dy + m22 * dz);
+                                    sumP += p; sumQ += q; sumR += r;
+                                    sumPR += p * r; sumQR += q * r; sumRR += r * r;
+                                }
+
+                                const double nPtsD(static_cast<double>(nFitPts));
+                                const double denomR(sumR * sumR - nPtsD * sumRR);
+                                if (std::fabs(denomR) >= std::numeric_limits<double>::epsilon())
+                                {
+                                    const double aP((sumR * sumP - nPtsD * sumPR) / denomR);
+                                    const double bP((sumP - aP * sumR) / nPtsD);
+                                    const double aQ((sumR * sumQ - nPtsD * sumQR) / denomR);
+                                    const double bQ((sumQ - aQ * sumR) / nPtsD);
+                                    const double mag(std::sqrt(1. + aP * aP + aQ * aQ));
+                                    const double dirP(aP / mag), dirQ(aQ / mag), dirR(1. / mag);
+
+                                    CartesianVector direction(
+                                        static_cast<float>(m00 * dirP + m10 * dirQ + m20 * dirR),
+                                        static_cast<float>(m01 * dirP + m11 * dirQ + m21 * dirR),
+                                        static_cast<float>(m02 * dirP + m12 * dirQ + m22 * dirR));
+                                    const CartesianVector intercept(
+                                        cpx + static_cast<float>(m00 * bP + m10 * bQ),
+                                        cpy + static_cast<float>(m01 * bP + m11 * bQ),
+                                        cpz + static_cast<float>(m02 * bP + m12 * bQ));
+
+                                    float dirCosR(direction.GetDotProduct(intercept) / intercept.GetMagnitude());
+                                    if (0.f > dirCosR)
+                                    {
+                                        dirCosR = -dirCosR;
+                                        direction = direction * -1.f;
+                                    }
+
+                                    double chi2PQ(0.), rms(0.), sumA(0.), sumL(0.), sumAL(0.), sumLL(0.);
+                                    const float ix(intercept.GetX()), iy(intercept.GetY()), iz(intercept.GetZ());
+                                    const float dux(direction.GetX()), duy(direction.GetY()), duz(direction.GetZ());
+                                    for (unsigned int pi = 0u; pi < nFitPts; ++pi)
+                                    {
+                                        const CartesianVector &pos(pts[pi].GetPosition());
+                                        const double dx(pos.GetX() - cpx), dy(pos.GetY() - cpy), dz(pos.GetZ() - cpz);
+                                        const double p(m00 * dx + m01 * dy + m02 * dz);
+                                        const double q(m10 * dx + m11 * dy + m12 * dz);
+                                        const double r(m20 * dx + m21 * dy + m22 * dz);
+                                        const double err(pts[pi].GetCellSize() / 3.46);
+                                        const double invErr(1. / err);
+                                        const double chiP((p - aP * r - bP) * invErr);
+                                        const double chiQ((q - aQ * r - bQ) * invErr);
+                                        chi2PQ += chiP * chiP + chiQ * chiQ;
+
+                                        const float dfx(pos.GetX() - ix), dfy(pos.GetY() - iy), dfz(pos.GetZ() - iz);
+                                        const float cx(duy * dfz - duz * dfy), cy(duz * dfx - dux * dfz), cz(dux * dfy - duy * dfx);
+                                        rms += static_cast<double>(cx * cx + cy * cy + cz * cz);
+                                        const float a(dux * dfx + duy * dfy + duz * dfz);
+                                        const float l(static_cast<float>(pts[pi].GetPseudoLayer()));
+                                        sumA += a; sumL += l; sumAL += a * l; sumLL += l * l;
+                                    }
+
+                                    const double denomL(sumL * sumL - nPtsD * sumLL);
+                                    if ((std::fabs(denomL) > std::numeric_limits<double>::epsilon()) &&
+                                        (0. > ((sumL * sumA - nPtsD * sumAL) / denomL)))
+                                    {
+                                        direction = direction * -1.f;
+                                    }
+
+                                    st.fitResult.SetDirection(direction);
+                                    st.fitResult.SetIntercept(intercept);
+                                    st.fitResult.SetChi2(static_cast<float>(chi2PQ / nPtsD));
+                                    st.fitResult.SetRms(static_cast<float>(std::sqrt(rms / nPtsD)));
+                                    st.fitResult.SetRadialDirectionCosine(dirCosR);
+                                    st.fitResult.SetSuccessFlag(true);
+                                }
+                            }
+                            catch (StatusCodeException &)
+                            {
+                                st.fitResult.SetSuccessFlag(false);
+                            }
+                        }
+#else
                         (void) ClusterFitHelper::FitPoints(fitPoints, st.fitResult);
+#endif
 
                         if (st.fitResult.IsFitSuccessful())
                         {
@@ -1206,22 +1323,7 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
                             const float clampedHi(std::min(m_maxClusterDirProjection, dAlongHi + 0.1f));
                             const float maxAbsAlong(std::max(std::fabs(clampedLo), std::fabs(clampedHi)));
                             const float spanMaxPerp(rawBound * (maxAbsAlong * ctx.tanConeAngle + ctx.conePadTerm));
-                            if (boxDistSq > ((maxAbsAlong * maxAbsAlong + spanMaxPerp * spanMaxPerp * 1.0002f) * 1.002f + 0.5f))
-                                return false;
-
-                            if (lf.pad > 0.04f)
-                            {
-                                const float dcx(qx - 0.5f * (lf.minX + lf.maxX));
-                                const float dcy(qy - 0.5f * (lf.minY + lf.maxY));
-                                const float dcz(qz - 0.5f * (lf.minZ + lf.maxZ));
-                                const float cx(uy * dcz - uz * dcy);
-                                const float cy(uz * dcx - ux * dcz);
-                                const float cz(ux * dcy - uy * dcx);
-                                const float perpLim(spanMaxPerp * 1.0002f + lf.pad);
-                                if ((cx * cx + cy * cy + cz * cz) > (perpLim * perpLim))
-                                    return false;
-                            }
-                            return true;
+                            return (boxDistSq <= ((maxAbsAlong * maxAbsAlong + spanMaxPerp * spanMaxPerp * 1.0002f) * 1.002f + 0.5f));
                         };
 
                         const float r1((0u != (lf.flags & 4u)) ? rawMip5 : ((0u != (lf.flags & 8u)) ? rawInit5 : rawUnscaled));
@@ -1816,12 +1918,13 @@ StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalCo
     const float maxRawDistance, float &distance) const
 {
     const uint32_t nPositions(span.count);
+    const float hx(ctx.hitPosition.GetX());
+    const float hy(ctx.hitPosition.GetY());
+    const float hz(ctx.hitPosition.GetZ());
+    const float ux(clusterDirection.GetX()), uy(clusterDirection.GetY()), uz(clusterDirection.GetZ());
 
     if ((nPositions >= 3u) && (ctx.conePadTerm >= 1e-4f))
     {
-        const float hx(ctx.hitPosition.GetX());
-        const float hy(ctx.hitPosition.GetY());
-        const float hz(ctx.hitPosition.GetZ());
         const float boxDistSq(ConeClusteringAlgorithm::PointToSpanBoxDistSq(hx, hy, hz, span));
 
         if (boxDistSq > m_coneApproachMaxSeparation2)
@@ -1830,7 +1933,6 @@ StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalCo
         const float dxLo(hx - span.maxX), dxHi(hx - span.minX);
         const float dyLo(hy - span.maxY), dyHi(hy - span.minY);
         const float dzLo(hz - span.maxZ), dzHi(hz - span.minZ);
-        const float ux(clusterDirection.GetX()), uy(clusterDirection.GetY()), uz(clusterDirection.GetZ());
 
         const float dAlongLo((ux >= 0.f ? ux * dxLo : ux * dxHi) + (uy >= 0.f ? uy * dyLo : uy * dyHi) + (uz >= 0.f ? uz * dzLo : uz * dzHi));
         const float dAlongHi((ux >= 0.f ? ux * dxHi : ux * dxLo) + (uy >= 0.f ? uy * dyHi : uy * dyLo) + (uz >= 0.f ? uz * dzHi : uz * dzLo));
@@ -1855,12 +1957,13 @@ StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalCo
 
     for (uint32_t k = 0; k < nPositions; ++k)
     {
-        const CartesianVector positionDifference(ctx.hitPosition - layerPositions[k]);
+        const CartesianVector &lp(layerPositions[k]);
+        const float dx(hx - lp.GetX()), dy(hy - lp.GetY()), dz(hz - lp.GetZ());
 
-        if (positionDifference.GetMagnitudeSquared() > m_coneApproachMaxSeparation2)
+        if ((dx * dx + dy * dy + dz * dz) > m_coneApproachMaxSeparation2)
             continue;
 
-        const float dAlong(clusterDirection.GetDotProduct(positionDifference));
+        const float dAlong(ux * dx + uy * dy + uz * dz);
 
         if ((dAlong < m_maxClusterDirProjection) && (dAlong > m_minClusterDirProjection))
         {
@@ -1869,8 +1972,8 @@ StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalCo
             if (dCut < std::numeric_limits<float>::epsilon())
                 return STATUS_CODE_FAILURE;
 
-            const CartesianVector crossProd(clusterDirection.GetCrossProduct(positionDifference));
-            const float dPerp2(crossProd.GetMagnitudeSquared());
+            const float cx(uy * dz - uz * dy), cy(uz * dx - ux * dz), cz(ux * dy - uy * dx);
+            const float dPerp2(cx * cx + cy * cy + cz * cz);
 
             if (currentBound < (std::numeric_limits<float>::max() * 0.1f))
             {

@@ -12,7 +12,8 @@ namespace lc_content
 {
 
 template<>
-KDTreeCube fill_and_bound_3d_kd_tree<const pandora::Track>(const pandora::Algorithm *const /*caller*/, const MANAGED_CONTAINER<const pandora::Track *> &points,
+KDTreeCube fill_and_bound_3d_kd_tree<const pandora::Track>(const pandora::Algorithm *const /*caller*/,
+    const typename pandora::ManagedObjectContainer<const pandora::Track>::Type &points,
     std::vector<KDTreeNodeInfoT<const pandora::Track*, 3> > &nodes, bool passthru)
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
@@ -53,7 +54,7 @@ KDTreeCube fill_and_bound_3d_kd_tree<const pandora::Track>(const pandora::Algori
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller, const MANAGED_CONTAINER<const pandora::CaloHit *> &points,
+KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller, const pandora::CaloHitList &points,
     std::vector<KDTreeNodeInfoT<const pandora::CaloHit*, 4> > &nodes, bool passthru)
 {
     std::array<float, 4> minpos{ {0.f, 0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f, 0.f} };

@@ -380,11 +380,19 @@ bool ClusterHelper::CanMergeCluster(const Pandora &pandora, const Cluster *const
     if (0 == pCluster->GetNCaloHits())
         return false;
 
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+    if (pCluster->GetMipFraction() - minMipFraction > std::numeric_limits<float>::epsilon())
+        return true;
+
+    if (!(pCluster->PassPhotonId(pandora)))
+        return true;
+#else
     if (!(pCluster->PassPhotonId(pandora)))
         return true;
 
     if (pCluster->GetMipFraction() - minMipFraction > std::numeric_limits<float>::epsilon())
         return true;
+#endif
 
     return (pCluster->GetFitToAllHitsResult().IsFitSuccessful() && (pCluster->GetFitToAllHitsResult().GetRms() < maxAllHitsFitRms));
 }

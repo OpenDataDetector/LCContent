@@ -163,7 +163,8 @@ inline std::pair<float, float> minmax(const float a, const float b)
  *  @return KDTreeCube
  */
 template<typename T>
-KDTreeCube fill_and_bound_3d_kd_tree(const MANAGED_CONTAINER<const T*> &points, std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes);
+KDTreeCube fill_and_bound_3d_kd_tree(const typename pandora::ManagedObjectContainer<T>::Type &points,
+    std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes);
 
 /**
  *  @brief  fill_and_bound_3d_kd_tree_by_index
@@ -187,7 +188,8 @@ KDTreeCube fill_and_bound_3d_kd_tree_by_index(const std::vector<const T*> &point
  *  @return KDTreeCube
  */
 template<typename T>
-KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller, const MANAGED_CONTAINER<const T*> &points,
+KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller,
+    const typename pandora::ManagedObjectContainer<T>::Type &points,
     std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes, bool passthru = false);
 
 /**
@@ -200,7 +202,7 @@ KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller, con
  * 
  *  @return KDTreeTesseract
  */
-KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller, const MANAGED_CONTAINER<const pandora::CaloHit*> &points,
+KDTreeTesseract fill_and_bound_4d_kd_tree(const pandora::Algorithm *const caller, const pandora::CaloHitList &points,
     std::vector<KDTreeNodeInfoT<const pandora::CaloHit*, 4> > &nodes, bool passthru = false);
 
 /**
@@ -369,7 +371,8 @@ inline const pandora::CartesianVector &kdtree_type_adaptor<const pandora::Cartes
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template<typename T>
-KDTreeCube fill_and_bound_3d_kd_tree(const MANAGED_CONTAINER<const T*> &points, std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes)
+KDTreeCube fill_and_bound_3d_kd_tree(const typename pandora::ManagedObjectContainer<T>::Type &points,
+    std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes)
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
 
@@ -441,7 +444,8 @@ KDTreeCube fill_and_bound_3d_kd_tree_by_index(const std::vector<const T*> &point
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 template<typename T>
-KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller, const MANAGED_CONTAINER<const T*> &points,
+KDTreeCube fill_and_bound_3d_kd_tree(const pandora::Algorithm *const caller,
+    const typename pandora::ManagedObjectContainer<T>::Type &points,
     std::vector<KDTreeNodeInfoT<const T*, 3> > &nodes, bool passthru)
 {
     std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
