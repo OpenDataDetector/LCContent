@@ -217,13 +217,8 @@ private:
 
     typedef KDTreeLinkerAlgo<int32_t, 3> TrackKDTree3D;
     typedef KDTreeNodeInfoT<int32_t, 3> TrackKDNode3D;
-#ifdef PANDORA_STRICT_BYTE_IDENTICAL
     typedef KDTreeLinkerAlgo<int32_t, 4> HitKDTree4D;
     typedef KDTreeNodeInfoT<int32_t, 4> HitKDNode4D;
-#else
-    typedef KDTreeLinkerAlgo<uint32_t, 3> SameLayerKDTree3D;
-    typedef KDTreeNodeInfoT<uint32_t, 3> SameLayerKDNode3D;
-#endif
 
     struct ScratchWorkspace
     {
@@ -241,7 +236,6 @@ private:
         std::vector<uint32_t>                   nearbyClusterIds;
         std::vector<uint32_t>                   trackCachePool;
         std::vector<uint32_t>                   hitCachePool;
-#ifdef PANDORA_STRICT_BYTE_IDENTICAL
         std::vector<HitKDNode4D>                hitNodes4D;
         std::vector<HitKDNode4D>                foundHits4D;
         HitKDTree4D                             hitsKdTree;
@@ -249,11 +243,6 @@ private:
         std::array<float, 4>                    maxpos4;
         unsigned int                            nAvailHits4D;
         bool                                    hitsKdTreeBuilt;
-#else
-        std::vector<SameLayerKDNode3D>          sameLayerNodes;
-        std::vector<SameLayerKDNode3D>          foundSameLayerHits;
-        SameLayerKDTree3D                       sameLayerTree;
-#endif
         mutable pandora::ClusterFitPointList    fitPoints;
 
         std::vector<uint8_t>                    available;

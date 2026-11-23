@@ -98,6 +98,10 @@ namespace
         std::vector<float>      m_cy;
         std::vector<float>      m_cz;
         std::vector<float>      m_rad;
+        std::vector<float>      m_dirX;
+        std::vector<float>      m_dirY;
+        std::vector<float>      m_dirZ;
+        std::vector<uint8_t>    m_dirUnit;
         std::size_t             m_nWords;
         bool                    m_useGrid;
         std::vector<uint64_t>   m_xSlabs;
@@ -136,6 +140,10 @@ namespace
             m_cy.clear();
             m_cz.clear();
             m_rad.clear();
+            m_dirX.clear();
+            m_dirY.clear();
+            m_dirZ.clear();
+            m_dirUnit.clear();
 
             for (int q = 0; q < nInit; ++q)
             {
@@ -154,6 +162,22 @@ namespace
                 m_cy.push_back(g.m_sphereCentre.GetY());
                 m_cz.push_back(g.m_sphereCentre.GetZ());
                 m_rad.push_back(g.m_sphereRadius);
+                if (g.m_nHits > 0U)
+                {
+                    const CartesianVector &pDir(g.GetInitialDirection());
+                    const float magSq(g.m_initialDirMagSq);
+                    m_dirX.push_back(pDir.GetX());
+                    m_dirY.push_back(pDir.GetY());
+                    m_dirZ.push_back(pDir.GetZ());
+                    m_dirUnit.push_back(((magSq > 0.9998f) && (magSq < 1.0002f)) ? 1U : 0U);
+                }
+                else
+                {
+                    m_dirX.push_back(0.f);
+                    m_dirY.push_back(0.f);
+                    m_dirZ.push_back(0.f);
+                    m_dirUnit.push_back(0U);
+                }
             }
 
             const std::size_t nP(m_cid.size());
@@ -801,6 +825,26 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         const float *const pCy(&parentTable.m_cy[0]);
         const float *const pCz(&parentTable.m_cz[0]);
         const float *const pRad(&parentTable.m_rad[0]);
+        const float *const pDirX(&parentTable.m_dirX[0]);
+        const float *const pDirY(&parentTable.m_dirY[0]);
+        const float *const pDirZ(&parentTable.m_dirZ[0]);
+        const uint8_t *const pDirUnit(&parentTable.m_dirUnit[0]);
+
+        float dDirX(0.f), dDirY(0.f), dDirZ(0.f);
+        bool dDirUnit(false);
+        const float minCosSafe((m_contactParameters.m_minCosOpeningAngle * 0.9995f) - 1.e-4f);
+        if ((dGeom.m_nHits > 0U) && (m_contactParameters.m_minCosOpeningAngle > -0.999f) && (m_contactParameters.m_minCosOpeningAngle <= 1.f))
+        {
+            const CartesianVector &dd(dGeom.GetInitialDirection());
+            const float dMagSq(dGeom.m_initialDirMagSq);
+            if ((dMagSq > 0.9998f) && (dMagSq < 1.0002f))
+            {
+                dDirX = dd.GetX();
+                dDirY = dd.GetY();
+                dDirZ = dd.GetZ();
+                dDirUnit = true;
+            }
+        }
 
         const std::size_t nWords(parentTable.m_nWords);
         const bool useGrid(parentTable.m_useGrid);
@@ -868,6 +912,12 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 const int q(pCid[k]);
                 if (q == d)
                     continue;
+
+                if (dDirUnit && (0U != pDirUnit[k]) &&
+                    ((((dDirX * pDirX[k]) + (dDirY * pDirY[k])) + (dDirZ * pDirZ[k])) < minCosSafe))
+                {
+                    continue;
+                }
 
                 const float sdx(dCx - pCx[k]);
                 const float sdy(dCy - pCy[k]);

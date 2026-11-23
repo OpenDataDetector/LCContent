@@ -307,6 +307,12 @@ StatusCode PhotonReconstructionAlgorithm::CreatePhotons(const Cluster *const pCl
     m_peakSafeSkip.assign(nPeaks, 0u);
     size_t nPassingPreCut(0u);
 
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+    const LCShowerProfilePlugin *const pLcShowerPlugin(
+        dynamic_cast<const LCShowerProfilePlugin *>(PandoraContentApi::GetPlugins(*this)->GetShowerProfilePlugin()));
+    const float wholeClusterEmEnergy(pCluster->GetElectromagneticEnergy());
+#endif
+
     for (size_t iPeak = 0; iPeak < nPeaks; ++iPeak)
     {
         const ShowerProfilePlugin::ShowerPeak &showerPeak(showersPhoton[iPeak]);
@@ -332,6 +338,71 @@ StatusCode PhotonReconstructionAlgorithm::CreatePhotons(const Cluster *const pCl
 
         if (passes)
         {
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+            if (allFineHits && (peakEmEnergy >= std::numeric_limits<float>::epsilon()) && (radLenSum > 0.f))
+            {
+                const Track *pPreTrack(NULL);
+                float preMinDist(std::numeric_limits<float>::max());
+                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=,
+                    this->GetMinDistanceToTrackFromHits(hitList, m_minDistanceToTrackCutHigh, preMinDist, pPreTrack));
+
+                if ((preMinDist <= (m_minDistanceToTrackCutLow - 1.e-2f)) ||
+                    (preMinDist >= (m_minDistanceToTrackCutHigh + 5.e-2f)))
+                {
+                    m_peakSafeSkip[iPeak] = 1u;
+                    continue;
+                }
+
+                if (NULL != pLcShowerPlugin)
+                {
+                    float preStart(0.f), preDiscrepancy(0.f);
+                    bool longOk(false);
+                    try
+                    {
+                        pLcShowerPlugin->CalculateLongitudinalProfileFromHits(hitList, preStart, preDiscrepancy);
+                        longOk = true;
+                    }
+                    catch (const StatusCodeException &)
+                    {
+                        longOk = false;
+                    }
+
+                    if (longOk)
+                    {
+                        if ((preStart >= (m_maxLongProfileStart + 1.e-2f)) ||
+                            (preDiscrepancy >= (m_maxLongProfileDiscrepancy + 1.e-2f)))
+                        {
+                            m_peakSafeSkip[iPeak] = 1u;
+                            continue;
+                        }
+
+                        if ((wholeClusterEmEnergy > std::numeric_limits<float>::epsilon()) &&
+                            (preStart < (m_maxLongProfileStart - 1.e-2f)) &&
+                            (preDiscrepancy < (m_maxLongProfileDiscrepancy - 1.e-2f)) &&
+                            (preMinDist > (m_minDistanceToTrackCutLow + 1.e-2f)) &&
+                            (preMinDist < (m_minDistanceToTrackCutHigh - 5.e-2f)) &&
+                            (std::fabs(peakEmEnergy - m_energyCutForPid1) > 1.e-3f) &&
+                            (std::fabs(peakEmEnergy - m_energyCutForPid2) > 1.e-3f))
+                        {
+                            float pdfVars[6];
+                            pdfVars[PEAKRMS] = showerPeak.GetPeakRms();
+                            pdfVars[RMSXYRATIO] = showerPeak.GetRmsXYRatio();
+                            pdfVars[LONGPROFILESTART] = preStart;
+                            pdfVars[LONGPROFILEDISCREPANCY] = preDiscrepancy;
+                            pdfVars[PEAKENERGYFRACTION] = peakEmEnergy / wholeClusterEmEnergy;
+                            pdfVars[MINDISTANCETOTRACK] = preMinDist;
+
+                            const float prePid(this->GetPIDForPhotonIDFast(peakEmEnergy, pdfVars));
+                            if (!this->PassPhotonPIDCut(prePid + 1.e-3f, peakEmEnergy, isFromTrack))
+                            {
+                                m_peakSafeSkip[iPeak] = 1u;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             m_peakPassPreCut[iPeak] = 1u;
             ++nPassingPreCut;
         }

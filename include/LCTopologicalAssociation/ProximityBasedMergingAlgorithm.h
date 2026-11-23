@@ -36,6 +36,16 @@ private:
         pandora::CartesianVector    dir;
     };
 
+    struct ParentLayerBox
+    {
+        float   minX;
+        float   minY;
+        float   minZ;
+        float   maxX;
+        float   maxY;
+        float   maxZ;
+    };
+
     struct ParentLayerFilter
     {
         unsigned int    innerLayer;
@@ -54,17 +64,28 @@ private:
         float                       radius;
         float                       deltaDirMax;
         float                       dirNormMax;
-        float                       sMinX;
-        float                       sMaxX;
-        float                       sMinY;
-        float                       sMaxY;
-        float                       sMinZ;
-        float                       sMaxZ;
+        float                       minDirNormSq;
+        float                       nMinX;
+        float                       nMaxX;
+        float                       nMinY;
+        float                       nMaxY;
+        float                       nMinZ;
+        float                       nMaxZ;
+        float                       maxRho;
+        float                       minHitR;
+        float                       minMarginR;
+        float                       uMinX;
+        float                       uMaxX;
+        float                       uMinY;
+        float                       uMaxY;
+        float                       uMinZ;
+        float                       uMaxZ;
         unsigned int                innerLayer;
         unsigned int                outerLayer;
         unsigned int                showerStartLayer;
         uint32_t                    hitPoolOffset;
         uint32_t                    layerOffsetBase;
+        uint32_t                    layerBoxBase;
         float                       hadronicEnergy;
         float                       trackEnergySum;
         bool                        geomValid;
@@ -98,15 +119,9 @@ private:
 
         SpatialBitsetIndex() : m_nWords(0u), m_genDistLayers(0u) {}
 
-        static inline int SlabXY(const float v)
+        static inline int SlabUnit(const float u)
         {
-            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.01f)));
-            return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
-        }
-
-        static inline int SlabZ(const float z)
-        {
-            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 150.f))));
+            const int s(static_cast<int>(std::floor((u + 1.04f) * (64.f / 2.08f))));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
@@ -124,23 +139,26 @@ private:
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
-    void EnsureParentGeom(ClusterMergeInfo &pInfo);
+    void EnsureParentGeom(ClusterMergeInfo &pInfo, const bool computeUnitBounds);
 
     pandora::StatusCode GetGenericDistanceBetweenClusters(const ClusterMergeInfo &pInfo,
         const pandora::CartesianVector &headCentre, const float headRadius,
+        const float dHeadMinX, const float dHeadMinY, const float dHeadMinZ,
+        const float dHeadMaxX, const float dHeadMaxY, const float dHeadMaxZ,
         const unsigned int minExamLayer, const unsigned int maxExamLayer,
         const pandora::CartesianVector *const daughterHeadPositions, const uint32_t *const daughterSlotOffsets,
         const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const;
 
-    bool IsClusterFragment(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster) const;
+    bool IsClusterFragment(const ClusterMergeInfo &bestPInfo, const ClusterMergeInfo &dInfo) const;
 
-    bool HasSufficientCloseHits(const pandora::Cluster *const pDaughterCluster, const pandora::Cluster *const pParentCluster) const;
+    bool HasSufficientCloseHits(const ClusterMergeInfo &dInfo, const ClusterMergeInfo &bestPInfo) const;
 
     pandora::ClusterVector                          m_clusterVector;
     std::vector<ClusterMergeInfo>                   m_infos;
     std::vector<ParentLayerFilter>                  m_parentFilters;
     std::vector<ParentHit>                          m_parentHitPool;
     std::vector<uint32_t>                           m_parentLayerOffsetsPool;
+    std::vector<ParentLayerBox>                     m_parentLayerBoxPool;
     SpatialBitsetIndex                              m_spatialIndex;
     std::vector<pandora::CartesianVector>           m_daughterHeadPositions;
     std::vector<uint32_t>                           m_daughterSlotOffsets;

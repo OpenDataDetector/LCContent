@@ -489,11 +489,7 @@ StatusCode SoftClusterMergingAlgorithm::Run()
     }
 
     // Note: m_hitsKdTree3D.build() permutes m_hitNodes in place
-#ifdef PANDORA_STRICT_BYTE_IDENTICAL
-    const bool useKdTree(nInsertedTreeNodes > 48u);
-#else
     const bool useKdTree((nInsertedTreeNodes > 96u) && ((static_cast<size_t>(nSoftCandHits) * static_cast<size_t>(nInsertedTreeNodes)) > 2048u));
-#endif
     if (useKdTree)
     {
         const KDTreeCube hitsBoundingRegion3D(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2], maxpos[2]);
@@ -555,11 +551,7 @@ StatusCode SoftClusterMergingAlgorithm::Run()
                 m_firstSearchRadius[hitIdxI] = searchDistance;
             }
 
-#ifdef PANDORA_STRICT_BYTE_IDENTICAL
-            const float tightBoxHalf(hitSearchDistance);
-#else
             const float tightBoxHalf(std::min(hitSearchDistance, std::sqrt(currentMaxDist2Limit) * 1.0002f + 1e-2f));
-#endif
             const float queryPt[3] = { positionVectorI.GetX(), positionVectorI.GetY(), positionVectorI.GetZ() };
             int32_t bestHitIdxForThisI(-1);
 
