@@ -83,6 +83,7 @@ public:
         m_maxX(0.f),
         m_maxY(0.f),
         m_maxZ(0.f),
+        m_maxCellLengthScale(0.f),
         m_sphereCentre(0.f, 0.f, 0.f),
         m_sphereRadius(0.f),
         m_initialDir(0.f, 0.f, 0.f),
@@ -90,20 +91,22 @@ public:
         m_hasInitialDir(false),
         m_coneApex(0.f, 0.f, 0.f),
         m_coneDirection(0.f, 0.f, 0.f),
-        m_hasConeAxis(false)
+        m_hasConeAxis(false),
+        m_bvhReady(false)
     {
     }
 
     /**
      *  @brief  Populate cached geometry in a single pass over GetOrderedCaloHitList()
      */
-    void Build(const pandora::Cluster *const pCluster, const bool buildBvh = true)
+    void Build(const pandora::Cluster *const pCluster, const bool buildBvh = false)
     {
         m_pCluster = pCluster;
         m_nHits = pCluster->GetNCaloHits();
         m_initialDirMagSq = 0.f;
         m_hasInitialDir = false;
         m_hasConeAxis = false;
+        m_bvhReady = false;
 
         m_lx.clear();
         m_ly.clear();
@@ -129,6 +132,7 @@ public:
         float cMaxX(-std::numeric_limits<float>::max());
         float cMaxY(-std::numeric_limits<float>::max());
         float cMaxZ(-std::numeric_limits<float>::max());
+        float cMaxScale(0.f);
 
         float sumX(0.f), sumY(0.f), sumZ(0.f);
         unsigned int actualHits(0U);
@@ -183,6 +187,7 @@ public:
             if (lMaxX > cMaxX) cMaxX = lMaxX;
             if (lMaxY > cMaxY) cMaxY = lMaxY;
             if (lMaxZ > cMaxZ) cMaxZ = lMaxZ;
+            if (lMaxScale > cMaxScale) cMaxScale = lMaxScale;
 
             FastLayerSpan span;
             span.m_pseudoLayer = iter->first;
@@ -199,6 +204,7 @@ public:
         }
 
         m_actualHits = actualHits;
+        m_maxCellLengthScale = cMaxScale;
 
         if (0U == actualHits)
         {
@@ -212,6 +218,7 @@ public:
             m_maxZ = 0.f;
             m_sphereRadius = 0.f;
             m_sphereCentre = (m_nHits > 0U) ? pCluster->GetCentroid(m_innerLayer) : pandora::CartesianVector(0.f, 0.f, 0.f);
+            m_bvhReady = true;
             return;
         }
 
@@ -246,8 +253,28 @@ public:
         }
         m_sphereRadius = std::sqrt(maxDistanceSquared);
 
-        if (buildBvh && (actualHits > static_cast<unsigned int>(MIN_HITS_FOR_BVH)))
+        if (actualHits <= static_cast<unsigned int>(MIN_HITS_FOR_BVH))
+        {
+            m_bvhReady = true;
+        }
+        else if (buildBvh)
+        {
             this->BuildBVH(actualHits);
+            m_bvhReady = true;
+        }
+    }
+
+    /**
+     *  @brief  Lazily construct flat BVH on first hit-distance query
+     */
+    inline void EnsureBVH() const
+    {
+        if (!m_bvhReady)
+        {
+            if (m_actualHits > static_cast<unsigned int>(MIN_HITS_FOR_BVH))
+                this->BuildBVH(m_actualHits);
+            m_bvhReady = true;
+        }
     }
 
     /**
@@ -376,6 +403,8 @@ public:
     {
         if (0U == m_actualHits)
             return best;
+
+        this->EnsureBVH();
 
         if (m_bvhNodes.empty())
         {
@@ -506,6 +535,9 @@ public:
         unsigned int nCloseHits1(0U), nCloseHits2(0U);
         float minDistanceSquared(std::numeric_limits<float>::max());
 
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
+
         if (!dGeom.m_leafNodes.empty())
         {
             const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
@@ -602,6 +634,9 @@ public:
 
         const float cutoffSq(((maxCut * maxCut) * 1.0001f) + 1.e-3f);
 
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
+
         if (!dGeom.m_leafNodes.empty())
         {
             const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
@@ -691,6 +726,9 @@ public:
         const float effCut(std::min(strictCut, maxCut));
         const float cutoffSq(((effCut * effCut) * 1.0001f) + 1.e-3f);
 
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
+
         if (!dGeom.m_leafNodes.empty())
         {
             const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
@@ -777,6 +815,9 @@ public:
 
         unsigned int nCloseHits1(0U), nCloseHits2(0U);
         float minDistanceSquared(std::numeric_limits<float>::max());
+
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
 
         if (!dGeom.m_leafNodes.empty())
         {
@@ -907,6 +948,9 @@ public:
             return (curMinSq < maxCapSq) ? curMinSq : maxCapSq;
         };
 
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
+
         if (!dGeom.m_leafNodes.empty())
         {
             const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);
@@ -1036,6 +1080,16 @@ public:
 
         if ((dGeom.m_innerLayer > pGeom.m_outerLayer) || (pGeom.m_innerLayer > dGeom.m_outerLayer))
             return;
+
+        if (distanceThreshold > 0.f)
+        {
+            const float maxClusterSepCut((((1.5f * dGeom.m_maxCellLengthScale) * distanceThreshold) * 1.001f) + 1.e-2f);
+            const float clusterBoxDistSq = BoxBoxDistSq(
+                dGeom.m_minX, dGeom.m_minY, dGeom.m_minZ, dGeom.m_maxX, dGeom.m_maxY, dGeom.m_maxZ,
+                pGeom.m_minX, pGeom.m_minY, pGeom.m_minZ, pGeom.m_maxX, pGeom.m_maxY, pGeom.m_maxZ);
+            if (clusterBoxDistSq >= (maxClusterSepCut * maxClusterSepCut))
+                return;
+        }
 
         const FastLayerSpan *const layersD(&dGeom.m_layers[0]);
         const FastLayerSpan *const layersP(&pGeom.m_layers[0]);
@@ -1380,6 +1434,7 @@ public:
     float                               m_maxX;             ///< Cluster tight max X
     float                               m_maxY;             ///< Cluster tight max Y
     float                               m_maxZ;             ///< Cluster tight max Z
+    float                               m_maxCellLengthScale; ///< Maximum cell length scale across all cluster hits
     pandora::CartesianVector            m_sphereCentre;     ///< Exact bounding sphere centre
     float                               m_sphereRadius;     ///< Exact bounding sphere radius
 
@@ -1389,6 +1444,7 @@ public:
     mutable pandora::CartesianVector    m_coneApex;         ///< Lazily cached parent cone apex
     mutable pandora::CartesianVector    m_coneDirection;    ///< Lazily cached parent cone unit direction
     mutable bool                        m_hasConeAxis;      ///< Whether m_coneApex / m_coneDirection are populated
+    mutable bool                        m_bvhReady;         ///< Whether BVH has been built (or skipped for small clusters)
 
     std::vector<float>                  m_lx;               ///< Layer-ordered hit X
     std::vector<float>                  m_ly;               ///< Layer-ordered hit Y
@@ -1396,14 +1452,14 @@ public:
     std::vector<float>                  m_lCellScale;       ///< Layer-ordered hit cell length scale
     std::vector<FastLayerSpan>          m_layers;           ///< Sorted occupied pseudo layers
 
-    std::vector<float>                  m_bx;               ///< BVH-permuted hit X
-    std::vector<float>                  m_by;               ///< BVH-permuted hit Y
-    std::vector<float>                  m_bz;               ///< BVH-permuted hit Z
-    std::vector<FastBVHNode>            m_bvhNodes;         ///< Flat BVH nodes (root at 0)
-    std::vector<FastBVHNode>            m_leafNodes;        ///< Leaf BVH nodes for daughter group-skipping
+    mutable std::vector<float>          m_bx;               ///< BVH-permuted hit X
+    mutable std::vector<float>          m_by;               ///< BVH-permuted hit Y
+    mutable std::vector<float>          m_bz;               ///< BVH-permuted hit Z
+    mutable std::vector<FastBVHNode>    m_bvhNodes;         ///< Flat BVH nodes (root at 0)
+    mutable std::vector<FastBVHNode>    m_leafNodes;        ///< Leaf BVH nodes for daughter group-skipping
 
 private:
-    void BuildBVH(const unsigned int actualHits)
+    void BuildBVH(const unsigned int actualHits) const
     {
         std::vector<unsigned int> perm(actualHits);
         for (unsigned int i = 0U; i < actualHits; ++i)

@@ -46,6 +46,9 @@ StatusCode ShowerMipMergingAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+        return STATUS_CODE_SUCCESS;
+
     ClusterVector clusterVector;
     clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
@@ -67,23 +70,21 @@ StatusCode ShowerMipMergingAlgorithm::Run()
 
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    std::vector<std::pair<CartesianVector, float> > spheres;
-    spheres.reserve(nClusters);
+    std::vector<std::pair<CartesianVector, float> > spheres(nClusters, std::make_pair(CartesianVector(0.f, 0.f, 0.f), 0.f));
+    std::vector<uint8_t> sphereValid(nClusters, 0u);
     std::vector<unsigned int> innerLayers(nClusters, 0u);
     std::vector<unsigned int> outerLayers(nClusters, 0u);
 
     for (size_t k = 0; k < nClusters; ++k)
     {
         const Cluster *const pClu(clusterVector[k]);
-        float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
-        spheres.push_back(std::make_pair(centre, radius));
         innerLayers[k] = pClu->GetInnerPseudoLayer();
         outerLayers[k] = pClu->GetOuterPseudoLayer();
     }
 
     const float maxCentroidDiffWithSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
     const float maxCentroidDiffSq(maxCentroidDiffWithSlack * maxCentroidDiffWithSlack);
+    bool innerOrderPreserved(true);
 
     size_t i(0u);
     while (i < nClusters)
@@ -132,17 +133,34 @@ StatusCode ShowerMipMergingAlgorithm::Run()
         int bestDaughterIdx(-1);
         float bestDaughterClusterEnergy(std::numeric_limits<float>::max());
 
-        for (size_t j = 0; j < nClusters; ++j)
+        const size_t jStart(innerOrderPreserved ?
+            static_cast<size_t>(std::lower_bound(innerLayers.begin(), innerLayers.end(), parentInnerLayer) - innerLayers.begin()) : 0u);
+
+        for (size_t j = jStart; j < nClusters; ++j)
         {
+            const unsigned int daughterInnerLayer(innerLayers[j]);
+            if (daughterInnerLayer > projEndLayer)
+            {
+                if (innerOrderPreserved || (j > i))
+                    break;
+                continue;
+            }
+
             const Cluster *const pDaughterCluster(clusterVector[j]);
 
             if ((NULL == pDaughterCluster) || (i == j))
                 continue;
 
-            const unsigned int daughterInnerLayer(innerLayers[j]);
-            if ((daughterInnerLayer < parentInnerLayer) || (daughterInnerLayer > projEndLayer) || (outerLayers[j] < parentOuterLayer))
+            if ((daughterInnerLayer < parentInnerLayer) || (outerLayers[j] < parentOuterLayer))
                 continue;
 
+            if (!sphereValid[j])
+            {
+                float radius(0.f);
+                const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pDaughterCluster, radius));
+                spheres[j] = std::make_pair(centre, radius);
+                sphereValid[j] = 1u;
+            }
             const std::pair<CartesianVector, float> &daughterSphere(spheres[j]);
             const float maxCylDist(m_maxDistanceToClosestHit + daughterSphere.second * 1.0001f + 1e-2f);
             if ((daughterSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
@@ -179,11 +197,13 @@ StatusCode ShowerMipMergingAlgorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, clusterVector[bestDaughterIdx]));
             clusterVector[bestDaughterIdx] = NULL;
-
-            float updatedRadius(0.f);
-            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pParentCluster, updatedRadius));
-            spheres[i] = std::make_pair(updatedCentre, updatedRadius);
-            innerLayers[i] = pParentCluster->GetInnerPseudoLayer();
+            sphereValid[i] = 0u;
+            const unsigned int newInner(pParentCluster->GetInnerPseudoLayer());
+            if (newInner != innerLayers[i])
+            {
+                innerLayers[i] = newInner;
+                innerOrderPreserved = false;
+            }
             outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
             continue;
         }

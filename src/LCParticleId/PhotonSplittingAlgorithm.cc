@@ -61,11 +61,13 @@ StatusCode PhotonSplittingAlgorithm::Run()
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pPhotonClusterList));
 
     const ShowerProfilePlugin *const pShowerProfilePlugin(PandoraContentApi::GetPlugins(*this)->GetShowerProfilePlugin());
+    const float minPossibleCutOffE(std::min(m_minClusterEnergy1, std::min(m_minClusterEnergy2, m_minClusterEnergy3)));
     ClusterVector clusterVector(pPhotonClusterList->begin(), pPhotonClusterList->end());
     for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
     {
         const Cluster *const pCluster = *iter;
         if (pCluster->GetParticleId() != PHOTON) continue;
+        if (!(pCluster->GetElectromagneticEnergy() > minPossibleCutOffE)) continue;
 
         int nCloseTrack(0);
         for (TrackVector::const_iterator trackIter = trackVector.begin(), trackIterEnd = trackVector.end(); trackIter != trackIterEnd; ++trackIter)

@@ -53,12 +53,16 @@ namespace
     struct CachedParentTracks
     {
         bool                            m_ready;
+        bool                            m_mipReady;
         float                           m_trackEnergySum;
+        float                           m_mipFraction;
         std::vector<CachedTrackHelix>   m_tracks;
 
         CachedParentTracks() :
             m_ready(false),
-            m_trackEnergySum(0.f)
+            m_mipReady(false),
+            m_trackEnergySum(0.f),
+            m_mipFraction(0.f)
         {
         }
     };
@@ -81,7 +85,7 @@ namespace
 
     struct MfrParentSoATable
     {
-        enum { N_SLABS = 32 };
+        enum { N_SLABS = 64 };
 
         std::vector<int>        m_cid;
         std::vector<float>      m_minX;
@@ -108,13 +112,13 @@ namespace
 
         static inline int SlabXY(const float v)
         {
-            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.005f)));
+            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.01f)));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
         static inline int SlabZ(const float z)
         {
-            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 300.f))));
+            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 150.f))));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
@@ -296,7 +300,12 @@ namespace
         float &parentTrackEnergy, float &meanDistanceOut, float &closestDistanceOut)
     {
         const Cluster *const pParentCluster(pGeom.m_pCluster);
-        const bool passMipFractionCut((pParentCluster->GetMipFraction() - params.m_helixComparisonMipFractionCut) > std::numeric_limits<float>::epsilon());
+        if (!pTracks.m_mipReady)
+        {
+            pTracks.m_mipFraction = pParentCluster->GetMipFraction();
+            pTracks.m_mipReady = true;
+        }
+        const bool passMipFractionCut((pTracks.m_mipFraction - params.m_helixComparisonMipFractionCut) > std::numeric_limits<float>::epsilon());
 
         const unsigned int startLayer(dGeom.m_innerLayer);
         const unsigned int endLayer(passMipFractionCut ?
@@ -453,6 +462,9 @@ namespace
             }
 
             // Proven: distanceToClosestHit > exactDistCut, closeHitFraction1 == 0, closeHitFraction2 == 0
+            const bool guaranteedWithinMaxCut((centreSep + dGeom.m_sphereRadius + pGeom.m_sphereRadius) < (maxCut * 0.9999f));
+            bool checkedWithinMaxCut(guaranteedWithinMaxCut);
+
             unsigned int nContactLayers(0U);
             float contactFraction(0.f);
             FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
@@ -461,6 +473,14 @@ namespace
             FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
                 params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
                 coneFraction1, coneFraction2, coneFraction3);
+
+            const bool passesContactOrCone((nContactLayers > gateCuts.m_cutNLayers) || (coneFraction1 > gateCuts.m_cutConeFraction1));
+            if (passesContactOrCone && !checkedWithinMaxCut)
+            {
+                if (!FastClusterGeom::HasHitPairWithinMaxCut(dGeom, pGeom, centreSep, maxCut))
+                    return false;
+                checkedWithinMaxCut = true;
+            }
 
             if (!hasDaughterZ)
             {
@@ -475,15 +495,14 @@ namespace
                 parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
 
             const bool passesNonDistCuts =
-                (nContactLayers > gateCuts.m_cutNLayers) ||
-                (coneFraction1 > gateCuts.m_cutConeFraction1) ||
+                passesContactOrCone ||
                 (meanDistanceToHelix < gateCuts.m_cutMeanDistHelix) ||
                 (closestDistanceToHelix < gateCuts.m_cutClosestDistHelix);
 
             float sentinelDist(maxCut);
             if (passesNonDistCuts)
             {
-                if (!FastClusterGeom::HasHitPairWithinMaxCut(dGeom, pGeom, centreSep, maxCut))
+                if (!checkedWithinMaxCut && !FastClusterGeom::HasHitPairWithinMaxCut(dGeom, pGeom, centreSep, maxCut))
                     return false;
             }
             else if ((dGeom.m_innerLayer > gateCuts.m_minDaughterInnerLayer) && (gateCuts.m_maxHitDistance > gateCuts.m_exactDistCut))
@@ -1339,6 +1358,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
             hasDaughterZ[bestParentCid] = 0U;
             hasTrackCompE[bestParentCid] = 0U;
             hasDaughterProps[bestParentCid] = 0U;
+            parentTracks[bestParentCid].m_mipReady = false;
             m_cachedIsLeaving[bestParentCid] = -1;
 
             if (wasValidD)

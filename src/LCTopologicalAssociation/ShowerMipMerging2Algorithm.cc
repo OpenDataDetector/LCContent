@@ -45,6 +45,17 @@ StatusCode ShowerMipMerging2Algorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+    {
+        if (1u == pClusterList->size())
+        {
+            const Cluster *const pOnly(pClusterList->front());
+            if (pOnly->GetNCaloHits() > 0u)
+                (void) pOnly->PassPhotonId(this->GetPandora());
+        }
+        return STATUS_CODE_SUCCESS;
+    }
+
     ClusterVector clusterVector;
     clusterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
@@ -70,6 +81,7 @@ StatusCode ShowerMipMerging2Algorithm::Run()
     const float maxCentSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
     const float maxCentSlackSq(maxCentSlack * maxCentSlack);
     const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
+    bool innerOrderPreserved(true);
 
     size_t i(0u);
     while (i < nClusters)
@@ -105,15 +117,25 @@ StatusCode ShowerMipMerging2Algorithm::Run()
         int bestDaughterIdx(-1);
         float bestDaughterClusterEnergy(std::numeric_limits<float>::max());
 
-        for (size_t j = 0; j < nClusters; ++j)
+        const size_t jStart(innerOrderPreserved ?
+            static_cast<size_t>(std::upper_bound(innerLayers.begin(), innerLayers.end(), parentOuterLayer) - innerLayers.begin()) : 0u);
+
+        for (size_t j = jStart; j < nClusters; ++j)
         {
+            const unsigned int daughterInnerLayer(innerLayers[j]);
+            if ((daughterInnerLayer > parentOuterLayer) && ((daughterInnerLayer - parentOuterLayer) > m_maxLayerDifference))
+            {
+                if (innerOrderPreserved || (j > i))
+                    break;
+                continue;
+            }
+
             const Cluster *const pDaughterCluster(clusterVector[j]);
 
             if ((NULL == pDaughterCluster) || (i == j))
                 continue;
 
-            const unsigned int daughterInnerLayer(innerLayers[j]);
-            if ((daughterInnerLayer <= parentOuterLayer) || ((daughterInnerLayer - parentOuterLayer) > m_maxLayerDifference))
+            if (daughterInnerLayer <= parentOuterLayer)
                 continue;
 
             const CartesianVector daughterInnerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
@@ -152,7 +174,12 @@ StatusCode ShowerMipMerging2Algorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, clusterVector[bestDaughterIdx]));
             clusterVector[bestDaughterIdx] = NULL;
-            innerLayers[i] = pParentCluster->GetInnerPseudoLayer();
+            const unsigned int newInner(pParentCluster->GetInnerPseudoLayer());
+            if (newInner != innerLayers[i])
+            {
+                innerLayers[i] = newInner;
+                innerOrderPreserved = false;
+            }
             outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
             continue;
         }

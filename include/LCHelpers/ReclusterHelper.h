@@ -11,8 +11,103 @@
 #include "Pandora/PandoraInputTypes.h"
 #include "Pandora/PandoraInternal.h"
 
+#include "Objects/CaloHit.h"
+#include "Objects/Cluster.h"
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
 namespace lc_content
 {
+
+/**
+ *  @brief  Exact collision-free post-clustering partition cache for deduplicating identical reclustering trials
+ */
+class ReclusterPartitionCache
+{
+public:
+    struct TrialOutcome
+    {
+        uint64_t    m_hash;
+        uint32_t    m_offset;
+        uint32_t    m_length;
+        float       m_reclusterChi2;
+        bool        m_hasChi2ForHalt;
+    };
+
+    void Reset()
+    {
+        m_arena.clear();
+        m_outcomes.clear();
+    }
+
+    const TrialOutcome *FindOrInsert(const pandora::ClusterList *const pReclusterList, std::size_t &outTrialIdx)
+    {
+        m_scratch.clear();
+        m_scratch.push_back(static_cast<uintptr_t>(pReclusterList->size()));
+
+        for (const pandora::Cluster *const pCluster : *pReclusterList)
+        {
+            const pandora::Track *const pSeed(pCluster->IsTrackSeeded() ? pCluster->GetTrackSeed() : nullptr);
+            m_scratch.push_back(reinterpret_cast<uintptr_t>(pSeed));
+            const uintptr_t counts((static_cast<uintptr_t>(pCluster->GetNCaloHits()) << 32) |
+                                   static_cast<uintptr_t>(pCluster->GetNIsolatedCaloHits()));
+            m_scratch.push_back(counts);
+
+            const pandora::OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+            for (pandora::OrderedCaloHitList::const_iterator lIter = ohl.begin(), lIterEnd = ohl.end(); lIter != lIterEnd; ++lIter)
+            {
+                for (const pandora::CaloHit *const pHit : *lIter->second)
+                    m_scratch.push_back(reinterpret_cast<uintptr_t>(pHit));
+            }
+
+            const pandora::CaloHitList &isoList(pCluster->GetIsolatedCaloHitList());
+            for (const pandora::CaloHit *const pIsoHit : isoList)
+                m_scratch.push_back(reinterpret_cast<uintptr_t>(pIsoHit));
+        }
+
+        const uintptr_t *const data(m_scratch.data());
+        const std::size_t len(m_scratch.size());
+        uint64_t h(14695981039346656037ULL ^ static_cast<uint64_t>(len));
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            uint64_t x(static_cast<uint64_t>(data[i]));
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            h ^= x;
+            h *= 1099511628211ULL;
+        }
+
+        for (std::size_t k = 0, kEnd = m_outcomes.size(); k < kEnd; ++k)
+        {
+            const TrialOutcome &prev(m_outcomes[k]);
+            if ((prev.m_hash == h) && (prev.m_length == static_cast<uint32_t>(len)))
+            {
+                if (0 == std::memcmp(m_arena.data() + prev.m_offset, data, len * sizeof(uintptr_t)))
+                    return &prev;
+            }
+        }
+
+        const uint32_t off(static_cast<uint32_t>(m_arena.size()));
+        m_arena.insert(m_arena.end(), data, data + len);
+        outTrialIdx = m_outcomes.size();
+        m_outcomes.push_back(TrialOutcome{h, off, static_cast<uint32_t>(len), 0.f, false});
+        return nullptr;
+    }
+
+    void RecordHaltChi2(const std::size_t trialIdx, const float reclusterChi2)
+    {
+        m_outcomes[trialIdx].m_reclusterChi2 = reclusterChi2;
+        m_outcomes[trialIdx].m_hasChi2ForHalt = true;
+    }
+
+private:
+    std::vector<uintptr_t>      m_arena;
+    std::vector<uintptr_t>      m_scratch;
+    std::vector<TrialOutcome>   m_outcomes;
+};
 
 /**
  *  @brief  ReclusterResult class

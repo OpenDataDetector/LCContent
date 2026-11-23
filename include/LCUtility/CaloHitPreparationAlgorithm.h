@@ -40,21 +40,51 @@ public:
     ~CaloHitPreparationAlgorithm();
 
 private:
+    struct LayerHitEntry
+    {
+        float                   x;
+        float                   y;
+        float                   z;
+        float                   posMagSq;
+        float                   cellScale;
+        float                   mipEnergy;
+        int16_t                 gx;
+        int16_t                 gy;
+        int16_t                 gz;
+        uint8_t                 isBarrel;
+        uint8_t                 isMuon;
+        uint8_t                 isDigital;
+        uint8_t                 isFine;
+        int32_t                 nextInBucket;
+        const pandora::CaloHit *pCaloHit;
+    };
+
+    struct LayerGrid
+    {
+        std::vector<LayerHitEntry>  hits;
+        std::vector<int32_t>        bucketHeads;
+        uint32_t                    hashMask;
+        uint8_t                     kdTreeBuilt;
+
+        LayerGrid() : hashMask(0u), kdTreeBuilt(0u) {}
+    };
+
     pandora::StatusCode Run();
 
-    void InitializeKDTree(const unsigned int maxLayer);
+    void InitializeLayerGrids(const unsigned int maxLayer);
+    void EnsureLayerKDTree(const unsigned int layer) const;
 
     void CalculateCaloHitProperties(const unsigned int pseudoLayer, const uint32_t selfLocalIdx,
-        const pandora::CaloHit *const pCaloHit);
+        const LayerHitEntry &hitEntry);
 
     template <bool IsSameLayer>
     unsigned int IsolationCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
         const pandora::CartesianVector &positionVector, const float positionMagnitudeSquared,
-        const float isolationCutDistanceSquared, const KDTreeCube &searchRegionIso,
+        const float isolationCutDistanceSquared, const float searchDistance, const KDTreeCube &searchRegionIso,
         const unsigned int maxCountNeeded) const;
 
     unsigned int MipCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
-        const pandora::CaloHit *const pCaloHit) const;
+        const LayerHitEntry &hitEntry) const;
 
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -79,8 +109,9 @@ private:
     pandora::CaloHitVector              m_sortedHits;
     std::vector<unsigned int>           m_layerCounts;
     std::vector<pandora::CaloHitVector> m_hitsByLayer;
-    std::vector<HitKDNode3D>            m_layerNodes;
-    std::vector<HitKDTree3D>            m_layerKdTrees;
+    std::vector<LayerGrid>              m_layerGrids;
+    mutable std::vector<HitKDNode3D>    m_layerNodes;
+    mutable std::vector<HitKDTree3D>    m_layerKdTrees;
     signed char                         m_isFineGranularity[16];
 };
 

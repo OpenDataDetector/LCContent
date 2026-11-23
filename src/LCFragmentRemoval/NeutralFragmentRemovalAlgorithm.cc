@@ -40,7 +40,7 @@ namespace
 
     struct ParentSoATable
     {
-        enum { N_SLABS = 32 };
+        enum { N_SLABS = 64 };
 
         std::vector<int>        m_cid;
         std::vector<float>      m_minX;
@@ -67,13 +67,13 @@ namespace
 
         static inline int SlabXY(const float v)
         {
-            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.005f)));
+            const int s(static_cast<int>(std::floor((v + 3200.f) * 0.01f)));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
         static inline int SlabZ(const float z)
         {
-            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 300.f))));
+            const int s(static_cast<int>(std::floor((z + 4800.f) * (1.f / 150.f))));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 

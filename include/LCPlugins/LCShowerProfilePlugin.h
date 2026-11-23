@@ -29,6 +29,7 @@ public:
 
     void CalculateShowerStartLayer(const pandora::Cluster *const pCluster, unsigned int &showerStartLayer) const;
     void CalculateLongitudinalProfile(const pandora::Cluster *const pCluster, float &profileStart, float &profileDiscrepancy) const;
+    void CalculateLongitudinalProfileFromHits(const pandora::CaloHitList &caloHitList, float &profileStart, float &profileDiscrepancy) const;
     void CalculateTransverseProfile(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer, ShowerPeakList &showerPeakList) const;
     void CalculateTransverseProfile(const pandora::Cluster *const pCluster, const unsigned int maxPseudoLayer, ShowerPeakList &showerPeakList,
         const bool inclusiveMode) const;
@@ -51,6 +52,8 @@ private:
         int32_t     m_unusedTailIdx;
         uint8_t     m_isAvailable;
         uint8_t     m_potentialPeak;
+        uint8_t     m_inTouched;
+        uint8_t     m_inActive;
     };
 
     struct FlatShowerProfile
@@ -58,6 +61,8 @@ private:
         int                         m_nBins;
         std::vector<FlatBinEntry>   m_bins;
         std::vector<ArenaHitNode>   m_hitArena;
+        std::vector<uint16_t>       m_touchedBins;
+        std::vector<uint16_t>       m_activeBins;
 
         FlatShowerProfile();
 
@@ -66,7 +71,16 @@ private:
         const FlatBinEntry &At(const int uBin, const int vBin) const;
         void AppendUsedHit(const int uBin, const int vBin, const pandora::CaloHit *const pCaloHit);
         void AppendUnusedHit(const int uBin, const int vBin, const pandora::CaloHit *const pCaloHit);
+        void FinalizeActiveBins();
         void Swap(FlatShowerProfile &other);
+    };
+
+    struct LayerLongAccum
+    {
+        float           energy;
+        float           radLenSum;
+        unsigned int    nHits;
+        uint8_t         hasNonFine;
     };
 
     typedef std::pair<int, int> TwoDBin;                    ///< The two dimensional bin typedef
@@ -177,6 +191,14 @@ private:
     mutable ShowerPeakObjectVector          m_peaksNext;
     mutable TwoDBinVector                   m_discardedBins;
     mutable TwoDBinVector                   m_trackProjections;
+    mutable const pandora::Track           *m_cachedTkFirst;
+    mutable const pandora::Track           *m_cachedTkLast;
+    mutable size_t                          m_cachedTkVecSize;
+    mutable pandora::CartesianVector        m_cachedTkFirstPos;
+    mutable pandora::CartesianVector        m_cachedTkLastPos;
+    mutable std::vector<pandora::CartesianVector> m_cachedTkPositions;
+    mutable std::vector<LayerLongAccum>     m_layerLongScratch;
+    mutable pandora::ClusterFitPointList    m_fitPointsScratch;
 
     float        m_showerStartMipFraction;                  ///< Max layer mip-fraction to declare layer as shower-like
     unsigned int m_showerStartNonMipLayers;                 ///< Number of successive shower-like layers to identify shower start

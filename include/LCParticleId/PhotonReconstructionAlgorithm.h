@@ -121,6 +121,9 @@ private:
     pandora::StatusCode GetMinDistanceToTrack(const pandora::Cluster *const pCluster, const float maxRelevantDistance,
         float &minDistance, const pandora::Track *&pMinTrack) const;
 
+    pandora::StatusCode GetMinDistanceToTrackFromHits(const pandora::CaloHitList &caloHitList, const float maxRelevantDistance,
+        float &minDistance, const pandora::Track *&pMinTrack) const;
+
     mutable std::vector<PrecomputedTrack>           m_precomputedTracks;
     mutable std::vector<TrackIndexKDNode3D>         m_trackNodes;
     mutable TrackIndexKDTree3D                      m_tracksKdTree;
@@ -128,6 +131,7 @@ private:
     mutable std::vector<uint32_t>                   m_candTrackIndices;
     mutable std::vector<uint8_t>                    m_peakPassPreCut;
     mutable std::vector<uint8_t>                    m_peakSafeSkip;
+    mutable std::vector<uint8_t>                    m_peakIsPhoton;
     mutable signed char                             m_isFineGranularity[16];
     const LikelihoodPDFObject                      *m_pdfSlots[6];
 

@@ -21,9 +21,21 @@ namespace lc_content
 
 void LCShowerProfilePlugin::FlatShowerProfile::Reset(const int nBins, const size_t reserveHits)
 {
-    m_nBins = nBins;
-    const FlatBinEntry initEntry = { 0.f, -1, -1, -1, -1, 1u, 1u };
-    m_bins.assign(static_cast<size_t>(nBins) * static_cast<size_t>(nBins), initEntry);
+    const size_t totalBins(static_cast<size_t>(nBins) * static_cast<size_t>(nBins));
+    const FlatBinEntry initEntry = { 0.f, -1, -1, -1, -1, 0u, 0u, 0u, 0u };
+    if ((m_nBins != nBins) || (m_bins.size() != totalBins))
+    {
+        m_nBins = nBins;
+        m_bins.assign(totalBins, initEntry);
+    }
+    else
+    {
+        FlatBinEntry *const bins(m_bins.data());
+        for (size_t i = 0, iEnd = m_touchedBins.size(); i < iEnd; ++i)
+            bins[m_touchedBins[i]] = initEntry;
+    }
+    m_touchedBins.clear();
+    m_activeBins.clear();
     m_hitArena.clear();
     if (m_hitArena.capacity() < reserveHits)
         m_hitArena.reserve(reserveHits);
@@ -33,7 +45,18 @@ void LCShowerProfilePlugin::FlatShowerProfile::Reset(const int nBins, const size
 
 void LCShowerProfilePlugin::FlatShowerProfile::AppendUsedHit(const int uBin, const int vBin, const CaloHit *const pCaloHit)
 {
-    FlatBinEntry &entry(this->At(uBin, vBin));
+    const uint16_t flatIdx(static_cast<uint16_t>(uBin * m_nBins + vBin));
+    FlatBinEntry &entry(m_bins[flatIdx]);
+    if (0u == entry.m_inTouched)
+    {
+        entry.m_inTouched = 1u;
+        m_touchedBins.push_back(flatIdx);
+    }
+    if (0u == entry.m_inActive)
+    {
+        entry.m_inActive = 1u;
+        m_activeBins.push_back(flatIdx);
+    }
     const int32_t nodeIdx(static_cast<int32_t>(m_hitArena.size()));
     m_hitArena.push_back({ pCaloHit, -1 });
     if (entry.m_headIdx < 0)
@@ -47,7 +70,13 @@ void LCShowerProfilePlugin::FlatShowerProfile::AppendUsedHit(const int uBin, con
 
 void LCShowerProfilePlugin::FlatShowerProfile::AppendUnusedHit(const int uBin, const int vBin, const CaloHit *const pCaloHit)
 {
-    FlatBinEntry &entry(this->At(uBin, vBin));
+    const uint16_t flatIdx(static_cast<uint16_t>(uBin * m_nBins + vBin));
+    FlatBinEntry &entry(m_bins[flatIdx]);
+    if (0u == entry.m_inTouched)
+    {
+        entry.m_inTouched = 1u;
+        m_touchedBins.push_back(flatIdx);
+    }
     const int32_t nodeIdx(static_cast<int32_t>(m_hitArena.size()));
     m_hitArena.push_back({ pCaloHit, -1 });
     if (entry.m_unusedHeadIdx < 0)
@@ -59,16 +88,31 @@ void LCShowerProfilePlugin::FlatShowerProfile::AppendUnusedHit(const int uBin, c
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+void LCShowerProfilePlugin::FlatShowerProfile::FinalizeActiveBins()
+{
+    if (m_activeBins.size() > 1u)
+        std::sort(m_activeBins.begin(), m_activeBins.end());
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 void LCShowerProfilePlugin::FlatShowerProfile::Swap(FlatShowerProfile &other)
 {
     std::swap(m_nBins, other.m_nBins);
     m_bins.swap(other.m_bins);
     m_hitArena.swap(other.m_hitArena);
+    m_touchedBins.swap(other.m_touchedBins);
+    m_activeBins.swap(other.m_activeBins);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 LCShowerProfilePlugin::LCShowerProfilePlugin() :
+    m_cachedTkFirst(nullptr),
+    m_cachedTkLast(nullptr),
+    m_cachedTkVecSize(0u),
+    m_cachedTkFirstPos(0.f, 0.f, 0.f),
+    m_cachedTkLastPos(0.f, 0.f, 0.f),
     m_showerStartMipFraction(0.8f),
     m_showerStartNonMipLayers(2),
     m_longProfileBinWidth(0.5f),
@@ -389,6 +433,208 @@ void LCShowerProfilePlugin::CalculateLongitudinalProfile(const Cluster *const pC
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+void LCShowerProfilePlugin::CalculateLongitudinalProfileFromHits(const CaloHitList &caloHitList, float &profileStart, float &profileDiscrepancy) const
+{
+    if (caloHitList.empty())
+        throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
+
+    double emEnergySum(0.);
+    unsigned int innerPseudoLayer(std::numeric_limits<unsigned int>::max());
+    unsigned int outerPseudoLayer(0u);
+    size_t nHitsTotal(0u);
+
+    for (CaloHitList::const_iterator hIter = caloHitList.begin(), hIterEnd = caloHitList.end(); hIter != hIterEnd; ++hIter)
+    {
+        const CaloHit *const pHit(*hIter);
+        emEnergySum += pHit->GetElectromagneticEnergy();
+        const unsigned int pl(pHit->GetPseudoLayer());
+        if (pl < innerPseudoLayer) innerPseudoLayer = pl;
+        if (pl > outerPseudoLayer) outerPseudoLayer = pl;
+        ++nHitsTotal;
+    }
+
+    const float clusterEnergy(static_cast<float>(emEnergySum));
+    if ((clusterEnergy < std::numeric_limits<float>::epsilon()) || (nHitsTotal < 1u))
+        throw StatusCodeException(STATUS_CODE_INVALID_PARAMETER);
+
+    // Determine dominant inner-layer HitType and initialDirection, plus occupied layer count
+    float hitTypeHadEnergy[16] = { 0.f };
+    HitType bestInnerHitType(ECAL);
+    float bestInnerTypeEnergy(-1.f);
+    CartesianVector innerDirSum(0.f, 0.f, 0.f);
+
+    const unsigned int layerSpan(outerPseudoLayer - innerPseudoLayer + 1u);
+    const LayerLongAccum zeroAcc = { 0.f, 0.f, 0u, 0u };
+    m_layerLongScratch.assign(layerSpan, zeroAcc);
+    unsigned int nOccupiedLayers(0u);
+
+    m_fitPointsScratch.clear();
+    m_fitPointsScratch.reserve(nHitsTotal);
+
+    for (CaloHitList::const_iterator hIter = caloHitList.begin(), hIterEnd = caloHitList.end(); hIter != hIterEnd; ++hIter)
+    {
+        const CaloHit *const pHit(*hIter);
+        const unsigned int pl(pHit->GetPseudoLayer());
+        LayerLongAccum &acc(m_layerLongScratch[pl - innerPseudoLayer]);
+        if (0u == acc.nHits)
+            ++nOccupiedLayers;
+        ++acc.nHits;
+
+        if (pl == innerPseudoLayer)
+        {
+            innerDirSum += pHit->GetExpectedDirection();
+            const HitType ht(pHit->GetHitType());
+            const unsigned int htIdx(static_cast<unsigned int>(ht));
+            if (htIdx < 16u)
+            {
+                hitTypeHadEnergy[htIdx] += pHit->GetHadronicEnergy();
+                if (hitTypeHadEnergy[htIdx] > bestInnerTypeEnergy)
+                {
+                    bestInnerTypeEnergy = hitTypeHadEnergy[htIdx];
+                    bestInnerHitType = ht;
+                }
+            }
+            else if (pHit->GetHadronicEnergy() > bestInnerTypeEnergy)
+            {
+                bestInnerTypeEnergy = pHit->GetHadronicEnergy();
+                bestInnerHitType = ht;
+            }
+        }
+
+        m_fitPointsScratch.push_back(ClusterFitPoint(pHit));
+    }
+
+    if (!this->IsFineGranularity(bestInnerHitType))
+        return;
+
+    CartesianVector clusterDirection(0.f, 0.f, 0.f);
+    ClusterFitResult fitResult;
+    if ((nOccupiedLayers >= 2u) && (STATUS_CODE_SUCCESS == ClusterFitHelper::FitPoints(m_fitPointsScratch, fitResult)) && fitResult.IsFitSuccessful())
+    {
+        clusterDirection = fitResult.GetDirection();
+    }
+    else
+    {
+        clusterDirection = innerDirSum.GetUnitVector();
+    }
+
+    // Reset energy/radLen sums and accumulate per-layer longitudinal profile
+    for (unsigned int s = 0u; s < layerSpan; ++s)
+    {
+        m_layerLongScratch[s].energy = 0.f;
+        m_layerLongScratch[s].radLenSum = 0.f;
+        m_layerLongScratch[s].nHits = 0u;
+        m_layerLongScratch[s].hasNonFine = 0u;
+    }
+
+    for (CaloHitList::const_iterator hIter = caloHitList.begin(), hIterEnd = caloHitList.end(); hIter != hIterEnd; ++hIter)
+    {
+        const CaloHit *const pHit(*hIter);
+        LayerLongAccum &acc(m_layerLongScratch[pHit->GetPseudoLayer() - innerPseudoLayer]);
+        if (0u != acc.hasNonFine)
+            continue;
+        if (!this->IsFineGranularity(pHit->GetHitType()))
+        {
+            acc.hasNonFine = 1u;
+            continue;
+        }
+        acc.energy += pHit->GetElectromagneticEnergy();
+        const float cosOpeningAngle(std::fabs(pHit->GetCellNormalVector().GetCosOpeningAngle(clusterDirection)));
+        acc.radLenSum += pHit->GetNCellRadiationLengths() / std::max(cosOpeningAngle, m_longProfileMinCosAngle);
+        ++acc.nHits;
+    }
+
+    m_longProfile.assign(m_longProfileNBins, 0.f);
+    float *const profile(m_longProfile.data());
+    float eCalEnergy(0.f), nRadiationLengths(0.f), nRadiationLengthsInLastLayer(0.f);
+    const unsigned int firstPseudoLayer(this->GetPandora().GetPlugins()->GetPseudoLayerPlugin()->GetPseudoLayerAtIp());
+
+    for (unsigned int iLayer = innerPseudoLayer; iLayer <= outerPseudoLayer; ++iLayer)
+    {
+        const LayerLongAccum &acc(m_layerLongScratch[iLayer - innerPseudoLayer]);
+        if (0u != acc.hasNonFine)
+            break;
+
+        if (0u == acc.nHits)
+        {
+            nRadiationLengths += nRadiationLengthsInLastLayer;
+            continue;
+        }
+
+        eCalEnergy += acc.energy;
+        const float nRadiationLengthsInLayer(acc.radLenSum / static_cast<float>(acc.nHits));
+        nRadiationLengthsInLastLayer = nRadiationLengthsInLayer;
+        nRadiationLengths += nRadiationLengthsInLayer;
+
+        if (innerPseudoLayer == iLayer)
+            nRadiationLengths *= static_cast<float>(innerPseudoLayer + 1 - firstPseudoLayer);
+
+        const float endPosition(nRadiationLengths / m_longProfileBinWidth);
+        const unsigned int endBin(std::min(static_cast<unsigned int>(endPosition), m_longProfileNBins - 1));
+        const float deltaPosition(nRadiationLengthsInLayer / m_longProfileBinWidth);
+        const float startPosition(endPosition - deltaPosition);
+        const unsigned int startBin(static_cast<unsigned int>(startPosition));
+
+        for (unsigned int iBin = startBin; iBin <= endBin; ++iBin)
+        {
+            float delta(1.f);
+            if (startBin == iBin)
+                delta -= startPosition - startBin;
+            else if (endBin == iBin)
+                delta -= 1.f - endPosition + endBin;
+            profile[iBin] += acc.energy * (delta / deltaPosition);
+        }
+    }
+
+    const unsigned int profileEndBin(std::min(static_cast<unsigned int>(nRadiationLengths / m_longProfileBinWidth), m_longProfileNBins));
+    if ((0 == profileEndBin) || (eCalEnergy < std::numeric_limits<float>::epsilon()))
+        throw StatusCodeException(STATUS_CODE_FAILURE);
+
+    const double a(m_longProfileParameter0 + m_longProfileParameter1 * std::log(clusterEnergy / m_longProfileCriticalEnergy));
+    const double gammaA(std::exp(lgamma(a)));
+    const float aMinus1F(static_cast<float>(a - 1.));
+    const double halfClusterEnergy(clusterEnergy / 2.);
+
+    if (m_expectedProfile.size() < profileEndBin)
+        m_expectedProfile.resize(profileEndBin);
+    float *const expectedProfile(m_expectedProfile.data());
+
+    for (unsigned int iBin = 0; iBin < profileEndBin; ++iBin)
+    {
+        expectedProfile[iBin] = static_cast<float>(halfClusterEnergy * std::pow(m_longHalfT[iBin], aMinus1F) *
+            m_longExpTerm[iBin] * m_longProfileBinWidth / gammaA);
+    }
+
+    unsigned int binOffsetAtMinDifference(0);
+    float minProfileDifference(std::numeric_limits<float>::max());
+
+    for (unsigned int iBinOffset = 0; iBinOffset < profileEndBin; ++iBinOffset)
+    {
+        float profileDifference(0.f);
+        for (unsigned int iBin = 0; iBin < profileEndBin; ++iBin)
+        {
+            if (iBin < iBinOffset)
+                profileDifference += profile[iBin];
+            else
+                profileDifference += std::fabs(expectedProfile[iBin - iBinOffset] - profile[iBin]);
+        }
+
+        if (profileDifference < minProfileDifference)
+        {
+            minProfileDifference = profileDifference;
+            binOffsetAtMinDifference = iBinOffset;
+        }
+
+        if (profileDifference - minProfileDifference > m_longProfileMaxDifference)
+            break;
+    }
+
+    profileStart = binOffsetAtMinDifference * m_longProfileBinWidth;
+    profileDiscrepancy = minProfileDifference / eCalEnergy;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 void LCShowerProfilePlugin::CalculateTransverseProfile(const Cluster *const pCluster, const unsigned int maxPseudoLayer, ShowerPeakList &showerPeakList,
     const bool inclusiveMode) const
 {
@@ -551,6 +797,7 @@ void LCShowerProfilePlugin::InitialiseTwoDShowerProfile(const Cluster *const pCl
             }
         }
     }
+    showerProfile.FinalizeActiveBins();
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -559,15 +806,52 @@ void LCShowerProfilePlugin::FindTracksProjection(const Cluster *const pCluster, 
     const CartesianVector &uAxis, const CartesianVector &vAxis, TwoDBinVector &trackProjectionVector) const
 {
     const float cellLengthScale(this->GetCellLengthScale(pCluster));
-    const int nOffsetBins(m_transProfileNBins / 2);
-    for (TrackVector::const_iterator iter = trackVector.begin(), iterEnd = trackVector.end(); iter != iterEnd; ++iter)
-    {
-        const Track *const pTrack(*iter);
-        if (!pTrack->CanFormClusterlessPfo() && !pTrack->CanFormPfo()) continue;
-        if (!(pTrack->GetDaughterList()).empty()) continue;
+    if (cellLengthScale < std::numeric_limits<float>::epsilon())
+        throw StatusCodeException(STATUS_CODE_FAILURE);
 
+    if (trackVector.empty())
+        return;
+
+    const Track *const curFirst(trackVector.front());
+    const Track *const curLast(trackVector.back());
+    const CartesianVector &curFirstPos((curFirst->GetTrackStateAtCalorimeter()).GetPosition());
+    const CartesianVector &curLastPos((curLast->GetTrackStateAtCalorimeter()).GetPosition());
+    const bool sameEndpoints =
+        (trackVector.size() == m_cachedTkVecSize) &&
+        (curFirst == m_cachedTkFirst) &&
+        (curLast == m_cachedTkLast) &&
+        (curFirstPos.GetX() == m_cachedTkFirstPos.GetX()) &&
+        (curFirstPos.GetY() == m_cachedTkFirstPos.GetY()) &&
+        (curFirstPos.GetZ() == m_cachedTkFirstPos.GetZ()) &&
+        (curLastPos.GetX() == m_cachedTkLastPos.GetX()) &&
+        (curLastPos.GetY() == m_cachedTkLastPos.GetY()) &&
+        (curLastPos.GetZ() == m_cachedTkLastPos.GetZ());
+
+    if (!sameEndpoints)
+    {
+        m_cachedTkVecSize = trackVector.size();
+        m_cachedTkFirst = curFirst;
+        m_cachedTkLast = curLast;
+        m_cachedTkFirstPos = curFirstPos;
+        m_cachedTkLastPos = curLastPos;
+        m_cachedTkPositions.clear();
+        m_cachedTkPositions.reserve(trackVector.size());
+
+        for (TrackVector::const_iterator iter = trackVector.begin(), iterEnd = trackVector.end(); iter != iterEnd; ++iter)
+        {
+            const Track *const pTrack(*iter);
+            if (!pTrack->CanFormClusterlessPfo() && !pTrack->CanFormPfo()) continue;
+            if (!(pTrack->GetDaughterList()).empty()) continue;
+            m_cachedTkPositions.push_back((pTrack->GetTrackStateAtCalorimeter()).GetPosition());
+        }
+    }
+
+    const int nOffsetBins(m_transProfileNBins / 2);
+    const CartesianVector *const tkPos(m_cachedTkPositions.data());
+    for (size_t i = 0, iEnd = m_cachedTkPositions.size(); i < iEnd; ++i)
+    {
         int uBin(0), vBin(0);
-        this->FindHitPositionProjection((pTrack->GetTrackStateAtCalorimeter()).GetPosition(), innerLayerCentroid, uAxis, vAxis, nOffsetBins, cellLengthScale, uBin, vBin);
+        this->FindHitPositionProjection(tkPos[i], innerLayerCentroid, uAxis, vAxis, nOffsetBins, cellLengthScale, uBin, vBin);
         if ((uBin >= 0) && (vBin >= 0) && (uBin < m_transProfileNBins) && (vBin < m_transProfileNBins))
         {
             trackProjectionVector.push_back(std::make_pair(uBin, vBin));
@@ -597,15 +881,36 @@ float LCShowerProfilePlugin::GetCellLengthScale(const Cluster *const pCluster) c
 
 void LCShowerProfilePlugin::MaskLowHeightRegions(FlatShowerProfile &showerProfile) const
 {
-    const size_t totalBins(showerProfile.m_bins.size());
     FlatBinEntry *const bins(showerProfile.m_bins.data());
-    for (size_t idx = 0; idx < totalBins; ++idx)
+    if (!(m_transProfilePeakThreshold > 0.f))
     {
-        if (bins[idx].m_energy < m_transProfilePeakThreshold)
+        const size_t totalBins(showerProfile.m_bins.size());
+        showerProfile.m_activeBins.clear();
+        showerProfile.m_activeBins.reserve(totalBins);
+        for (size_t idx = 0; idx < totalBins; ++idx)
         {
-            bins[idx].m_isAvailable = 0u;
-            bins[idx].m_potentialPeak = 0u;
+            FlatBinEntry &b(bins[idx]);
+            const uint8_t avail((b.m_energy < m_transProfilePeakThreshold) ? 0u : 1u);
+            b.m_isAvailable = avail;
+            b.m_potentialPeak = avail;
+            if (0u == b.m_inTouched)
+            {
+                b.m_inTouched = 1u;
+                showerProfile.m_touchedBins.push_back(static_cast<uint16_t>(idx));
+            }
+            if (0u != avail)
+                showerProfile.m_activeBins.push_back(static_cast<uint16_t>(idx));
         }
+        return;
+    }
+
+    const uint16_t *const active(showerProfile.m_activeBins.data());
+    for (size_t i = 0, iEnd = showerProfile.m_activeBins.size(); i < iEnd; ++i)
+    {
+        FlatBinEntry &b(bins[active[i]]);
+        const uint8_t avail((b.m_energy < m_transProfilePeakThreshold) ? 0u : 1u);
+        b.m_isAvailable = avail;
+        b.m_potentialPeak = avail;
     }
 }
 
@@ -613,18 +918,20 @@ void LCShowerProfilePlugin::MaskLowHeightRegions(FlatShowerProfile &showerProfil
 
 void LCShowerProfilePlugin::FindRawPeaksInTwoDShowerProfile(FlatShowerProfile &showerProfile, ShowerPeakObjectVector &showerPeakObjectVector) const
 {
-    for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
+    const int nBins(showerProfile.m_nBins);
+    FlatBinEntry *const bins(showerProfile.m_bins.data());
+    const uint16_t *const active(showerProfile.m_activeBins.data());
+    for (size_t i = 0, iEnd = showerProfile.m_activeBins.size(); i < iEnd; ++i)
     {
-        for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
-        {
-            const FlatBinEntry &entry(showerProfile.At(uBin, vBin));
-            if (0u == entry.m_isAvailable)
-                continue;
-            if ((0u != entry.m_potentialPeak) && this->IsPeak(showerProfile, uBin, vBin))
-            {
-                showerPeakObjectVector.emplace_back(showerProfile.At(uBin, vBin).m_energy, uBin, vBin);
-            }
-        }
+        const uint16_t flatIdx(active[i]);
+        const FlatBinEntry &entry(bins[flatIdx]);
+        if ((0u == entry.m_isAvailable) || (0u == entry.m_potentialPeak))
+            continue;
+
+        const int uBin(static_cast<int>(flatIdx) / nBins);
+        const int vBin(static_cast<int>(flatIdx) - uBin * nBins);
+        if (this->IsPeak(showerProfile, uBin, vBin))
+            showerPeakObjectVector.emplace_back(bins[flatIdx].m_energy, uBin, vBin);
     }
 }
 
@@ -659,19 +966,22 @@ void LCShowerProfilePlugin::AssociateBinsToPeaks(const FlatShowerProfile &shower
     if (showerPeakObjectVector.empty())
         return;
 
-    for (int uBin = 0; uBin < m_transProfileNBins; ++uBin)
+    const int nBins(showerProfile.m_nBins);
+    const FlatBinEntry *const bins(showerProfile.m_bins.data());
+    const uint16_t *const active(showerProfile.m_activeBins.data());
+    for (size_t i = 0, iEnd = showerProfile.m_activeBins.size(); i < iEnd; ++i)
     {
-        for (int vBin = 0; vBin < m_transProfileNBins; ++vBin)
-        {
-            if (0u == showerProfile.At(uBin, vBin).m_isAvailable)
-                continue;
+        const uint16_t flatIdx(active[i]);
+        if (0u == bins[flatIdx].m_isAvailable)
+            continue;
 
-            ShowerPeakObject *bestShowerPeakObject = NULL;
-            this->CalculateBestPeakUsingMetric(showerPeakObjectVector, uBin, vBin, bestShowerPeakObject);
-            if (bestShowerPeakObject)
-            {
-                bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin, vBin));
-            }
+        const int uBin(static_cast<int>(flatIdx) / nBins);
+        const int vBin(static_cast<int>(flatIdx) - uBin * nBins);
+        ShowerPeakObject *bestShowerPeakObject = NULL;
+        this->CalculateBestPeakUsingMetric(showerPeakObjectVector, uBin, vBin, bestShowerPeakObject);
+        if (bestShowerPeakObject)
+        {
+            bestShowerPeakObject->m_associatedBins.push_back(std::make_pair(uBin, vBin));
         }
     }
 }

@@ -10,6 +10,8 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "LCHelpers/ReclusterHelper.h"
+
 namespace lc_content
 {
 
@@ -53,6 +55,8 @@ private:
     float                   m_currentChi2ForReclusterHalt;          ///< If using ordered algorithms, halt if current chi2 above this value
 
     float                   m_minExcessEnergy;                      ///< If large chi2, still recluster if sufficient excess energy nearby
+
+    ReclusterPartitionCache m_partitionCache;                       ///< Reusable exact trial partition deduplication cache
 };
 
 } // namespace lc_content

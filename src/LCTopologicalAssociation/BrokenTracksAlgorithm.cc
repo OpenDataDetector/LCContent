@@ -92,6 +92,17 @@ StatusCode BrokenTracksAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+    {
+        if (1u == pClusterList->size())
+        {
+            const Cluster *const pOnly(pClusterList->front());
+            if (pOnly->GetNCaloHits() > 0u)
+                (void) pOnly->PassPhotonId(this->GetPandora());
+        }
+        return STATUS_CODE_SUCCESS;
+    }
+
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 

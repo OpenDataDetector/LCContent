@@ -45,10 +45,18 @@ StatusCode ConeBasedMergingAlgorithm::Run()
     // Begin by recalculating track-cluster associations
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_trackClusterAssociationAlgName));
 
+    const ClusterList *pCurrentClusterList = NULL;
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pCurrentClusterList));
+    if (pCurrentClusterList->size() < 2u)
+        return STATUS_CODE_SUCCESS;
+
     // Then prepare clusters for this merging algorithm
     ClusterVector daughterVector;
     ClusterFitResultMap parentFitResultMap;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->PrepareClusters(daughterVector, parentFitResultMap));
+
+    if ((daughterVector.size() < 2u) || parentFitResultMap.empty())
+        return STATUS_CODE_SUCCESS;
 
     ClusterVector parentVector;
     for (const auto &mapEntry : parentFitResultMap) parentVector.push_back(mapEntry.first);
@@ -174,6 +182,7 @@ StatusCode ConeBasedMergingAlgorithm::PrepareClusters(ClusterVector &daughterVec
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
     // Store cluster list in a vector and sort by descending inner layer, and by number of hits within a layer
+    daughterVector.reserve(pClusterList->size());
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         if ((*iter)->GetNCaloHits() < m_minHitsInCluster)
@@ -183,23 +192,26 @@ StatusCode ConeBasedMergingAlgorithm::PrepareClusters(ClusterVector &daughterVec
             daughterVector.push_back(*iter);
     }
 
+    if (daughterVector.size() < 2u)
+        return STATUS_CODE_SUCCESS;
+
     std::sort(daughterVector.begin(), daughterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    // Perform a mip fit to all parent candidate clusters
-    for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
+    const unsigned int maxDaughterInner(daughterVector.back()->GetInnerPseudoLayer());
+    const unsigned int secondMaxDaughterInner(daughterVector[daughterVector.size() - 2u]->GetInnerPseudoLayer());
+
+    // Perform a mip fit to all parent candidate clusters (which are a subset of daughterVector)
+    for (ClusterVector::const_iterator iter = daughterVector.begin(), iterEnd = daughterVector.end(); iter != iterEnd; ++iter)
     {
         const Cluster *const pCluster = *iter;
-
-        if (pCluster->GetNCaloHits() < m_minHitsInCluster)
-            continue;
-
-        if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
-            continue;
-
         const unsigned int innerLayer(pCluster->GetInnerPseudoLayer());
+        const unsigned int maxOtherInner((pCluster == daughterVector.back()) ? secondMaxDaughterInner : maxDaughterInner);
+        if ((innerLayer + m_minLayersToShowerStart) > maxOtherInner)
+            continue;
+
         const unsigned int showerStartLayer(pCluster->GetShowerStartLayer(this->GetPandora()));
 
-        if ((innerLayer > showerStartLayer) || ((showerStartLayer - innerLayer) < m_minLayersToShowerStart))
+        if ((innerLayer > showerStartLayer) || ((showerStartLayer - innerLayer) < m_minLayersToShowerStart) || (showerStartLayer > maxOtherInner))
             continue;
 
         const unsigned int fitEndLayer((showerStartLayer > 1) ? showerStartLayer - 1 : 0);

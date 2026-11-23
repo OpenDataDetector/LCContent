@@ -377,6 +377,9 @@ namespace
         const float cutoffSq = (maxHitCut < 1.e18f) ? (((maxHitCut * maxHitCut) * 1.0001f) + 1.e-3f) : std::numeric_limits<float>::max();
         float minDistanceSquared(cutoffSq);
 
+        dGeom.EnsureBVH();
+        pGeom.EnsureBVH();
+
         if (!dGeom.m_leafNodes.empty())
         {
             const FastBVHNode *const leaves(&dGeom.m_leafNodes[0]);

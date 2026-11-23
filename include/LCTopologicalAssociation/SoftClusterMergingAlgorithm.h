@@ -13,7 +13,7 @@
 #include "LCUtility/KDTreeLinkerAlgoT.h"
 
 #include <cstdint>
-#include <unordered_map>
+#include <string>
 #include <vector>
 
 namespace lc_content
@@ -38,29 +38,31 @@ public:
 private:
     typedef KDTreeLinkerAlgo<uint32_t, 3> HitIndexKDTree3D;
     typedef KDTreeNodeInfoT<uint32_t, 3> HitIndexKDNode3D;
-    typedef std::unordered_map<const pandora::ClusterList *, std::string> ClusterListToNameMap;
+
+    struct InputClusterEntry
+    {
+        const pandora::Cluster *pCluster;
+        uint8_t                 listIdx;
+    };
 
     pandora::StatusCode Run();
 
-    void GetInputClusters(pandora::ClusterList &clusterList, ClusterListToNameMap &clusterListToNameMap) const;
+    void CollectInputClusters(std::vector<InputClusterEntry> &entries, std::vector<std::string> &listNames) const;
     bool IsSoftCluster(const pandora::Cluster *const pDaughterCluster) const;
     bool CanNeverBeSoftInFuture(const pandora::Cluster *const pCluster) const;
     bool CanMergeSoftCluster(const pandora::Cluster *const pDaughterCluster, const float closestDistance, const bool isOuterFine) const;
     float GetMaxAcceptableDistance(const pandora::Cluster *const pDaughterCluster, const float distanceCut) const;
-
-    void MergeClusters(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster,
-        const ClusterListToNameMap &clusterListToNameMap) const;
-
-    pandora::StatusCode GetClusterListName(const pandora::Cluster *const pCluster, const ClusterListToNameMap &clusterListToNameMap,
-        std::string &listName) const;
 
     uint32_t FindRootCluster(const uint32_t p);
     void UniteClusters(const uint32_t p, const uint32_t q);
 
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
-    // Reusable scratch workspaces across reclustering calls
+    // Reusable scratch workspaces across calls
+    std::vector<InputClusterEntry>          m_inputEntries;
+    std::vector<std::string>                m_listNames;
     pandora::ClusterVector                  m_clusterVector;
+    std::vector<uint8_t>                    m_clusterListIdx;
     std::vector<uint32_t>                   m_quickUnionId;
     std::vector<uint8_t>                    m_canBeParent;
     std::vector<uint8_t>                    m_canNeverBeSoft;
@@ -68,10 +70,14 @@ private:
     std::vector<float>                      m_clusterHadEnergy;
     std::vector<const pandora::CaloHit *>   m_allHits;
     std::vector<uint32_t>                   m_hitToOrigCluster;
+    std::vector<uint32_t>                   m_hitPseudoLayer;
     std::vector<std::vector<uint32_t> >     m_clusterHitIndices;
     std::vector<HitIndexKDNode3D>           m_hitNodes;
     HitIndexKDTree3D                        m_hitsKdTree3D;
     std::vector<float>                      m_firstSearchRadius;
+    std::vector<uint64_t>                   m_softGridRaw;
+    std::vector<uint64_t>                   m_softGridTmp;
+    std::vector<uint64_t>                   m_softGridDilated;
 
     bool                    m_shouldUseCurrentClusterList;          ///< Whether to use clusters from the current list in the algorithm
     bool                    m_updateCurrentTrackClusterAssociations;///< Whether to update track-cluster associations for current list

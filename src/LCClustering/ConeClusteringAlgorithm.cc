@@ -20,6 +20,184 @@ using namespace pandora;
 namespace lc_content
 {
 
+namespace
+{
+    inline float PointBoxDistSq6(const float qx, const float qy, const float qz,
+        const float minX, const float minY, const float minZ,
+        const float maxX, const float maxY, const float maxZ)
+    {
+        const float dx((qx < minX) ? (minX - qx) : ((qx > maxX) ? (qx - maxX) : 0.f));
+        const float dy((qy < minY) ? (minY - qy) : ((qy > maxY) ? (qy - maxY) : 0.f));
+        const float dz((qz < minZ) ? (minZ - qz) : ((qz > maxZ) ? (qz - maxZ) : 0.f));
+        return (dx * dx + dy * dy + dz * dz);
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void ConeClusteringAlgorithm::LayerSpanIndex::Build()
+{
+    nodes.clear();
+    const int32_t nSpans(static_cast<int32_t>(leaves.size()));
+    if (nSpans <= static_cast<int32_t>(MIN_SPANS_FOR_BVH))
+        return;
+
+    const size_t estLeaves((leaves.size() + static_cast<size_t>(LEAF_CAP) - 1u) / static_cast<size_t>(LEAF_CAP));
+    nodes.reserve(2u * estLeaves + 2u);
+    nodes.push_back(SpanBVHNode());
+
+    struct BuildTask
+    {
+        int32_t nodeIdx;
+        int32_t lo;
+        int32_t hi;
+    };
+
+    BuildTask stack[64];
+    int sp(0);
+    stack[sp++] = { 0, 0, nSpans };
+
+    SpanLeaf *const leafArr(leaves.data());
+
+    while (sp > 0)
+    {
+        const BuildTask task(stack[--sp]);
+        float bMinX(leafArr[task.lo].minX), bMaxX(leafArr[task.lo].maxX);
+        float bMinY(leafArr[task.lo].minY), bMaxY(leafArr[task.lo].maxY);
+        float bMinZ(leafArr[task.lo].minZ), bMaxZ(leafArr[task.lo].maxZ);
+        float cMinX(leafArr[task.lo].minX + leafArr[task.lo].maxX);
+        float cMaxX(cMinX);
+        float cMinY(leafArr[task.lo].minY + leafArr[task.lo].maxY);
+        float cMaxY(cMinY);
+        float cMinZ(leafArr[task.lo].minZ + leafArr[task.lo].maxZ);
+        float cMaxZ(cMinZ);
+
+        for (int32_t k = task.lo + 1; k < task.hi; ++k)
+        {
+            const SpanLeaf &lf(leafArr[k]);
+            if (lf.minX < bMinX) bMinX = lf.minX;
+            if (lf.maxX > bMaxX) bMaxX = lf.maxX;
+            if (lf.minY < bMinY) bMinY = lf.minY;
+            if (lf.maxY > bMaxY) bMaxY = lf.maxY;
+            if (lf.minZ < bMinZ) bMinZ = lf.minZ;
+            if (lf.maxZ > bMaxZ) bMaxZ = lf.maxZ;
+
+            const float cx2(lf.minX + lf.maxX);
+            const float cy2(lf.minY + lf.maxY);
+            const float cz2(lf.minZ + lf.maxZ);
+            if (cx2 < cMinX) cMinX = cx2;
+            if (cx2 > cMaxX) cMaxX = cx2;
+            if (cy2 < cMinY) cMinY = cy2;
+            if (cy2 > cMaxY) cMaxY = cy2;
+            if (cz2 < cMinZ) cMinZ = cz2;
+            if (cz2 > cMaxZ) cMaxZ = cz2;
+        }
+
+        const int32_t cnt(task.hi - task.lo);
+        SpanBVHNode &nd(nodes[static_cast<size_t>(task.nodeIdx)]);
+        nd.minX = bMinX; nd.minY = bMinY; nd.minZ = bMinZ;
+        nd.maxX = bMaxX; nd.maxY = bMaxY; nd.maxZ = bMaxZ;
+
+        if (cnt <= static_cast<int32_t>(LEAF_CAP))
+        {
+            nd.leftOrStart = task.lo;
+            nd.count = cnt;
+        }
+        else
+        {
+            const float ex(cMaxX - cMinX), ey(cMaxY - cMinY), ez(cMaxZ - cMinZ);
+            const int axis = ((ex >= ey) && (ex >= ez)) ? 0 : ((ey >= ez) ? 1 : 2);
+            const int32_t mid(task.lo + (cnt >> 1));
+
+            std::nth_element(leafArr + task.lo, leafArr + mid, leafArr + task.hi,
+                [axis](const SpanLeaf &a, const SpanLeaf &b) -> bool
+                {
+                    if (0 == axis) return ((a.minX + a.maxX) < (b.minX + b.maxX));
+                    if (1 == axis) return ((a.minY + a.maxY) < (b.minY + b.maxY));
+                    return ((a.minZ + a.maxZ) < (b.minZ + b.maxZ));
+                });
+
+            const int32_t leftIdx(static_cast<int32_t>(nodes.size()));
+            nd.leftOrStart = leftIdx;
+            nd.count = 0;
+
+            nodes.push_back(SpanBVHNode());
+            nodes.push_back(SpanBVHNode());
+
+            stack[sp++] = { leftIdx + 1, mid, task.hi };
+            stack[sp++] = { leftIdx, task.lo, mid };
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+template <typename Visitor>
+void ConeClusteringAlgorithm::LayerSpanIndex::Query(const float qx, const float qy, const float qz,
+    const float maxDistSq, Visitor visitLeaf) const
+{
+    const size_t nLeaves(leaves.size());
+    if (0u == nLeaves)
+        return;
+
+    const SpanLeaf *const leafArr(leaves.data());
+
+    if (nodes.empty())
+    {
+        for (size_t i = 0; i < nLeaves; ++i)
+        {
+            const SpanLeaf &lf(leafArr[i]);
+            const float boxDistSq(PointBoxDistSq6(qx, qy, qz, lf.minX, lf.minY, lf.minZ, lf.maxX, lf.maxY, lf.maxZ));
+            if (boxDistSq <= maxDistSq)
+                visitLeaf(lf, boxDistSq);
+        }
+        return;
+    }
+
+    const SpanBVHNode *const nodeArr(nodes.data());
+    if (PointBoxDistSq6(qx, qy, qz, nodeArr[0].minX, nodeArr[0].minY, nodeArr[0].minZ,
+            nodeArr[0].maxX, nodeArr[0].maxY, nodeArr[0].maxZ) > maxDistSq)
+    {
+        return;
+    }
+
+    int32_t stack[64];
+    int sp(0);
+    stack[sp++] = 0;
+
+    while (sp > 0)
+    {
+        const SpanBVHNode &nd(nodeArr[stack[--sp]]);
+        if (nd.count > 0)
+        {
+            const int32_t endIdx(nd.leftOrStart + nd.count);
+            for (int32_t i = nd.leftOrStart; i < endIdx; ++i)
+            {
+                const SpanLeaf &lf(leafArr[i]);
+                const float boxDistSq(PointBoxDistSq6(qx, qy, qz, lf.minX, lf.minY, lf.minZ, lf.maxX, lf.maxY, lf.maxZ));
+                if (boxDistSq <= maxDistSq)
+                    visitLeaf(lf, boxDistSq);
+            }
+        }
+        else
+        {
+            const int32_t leftIdx(nd.leftOrStart);
+            const int32_t rightIdx(leftIdx + 1);
+            const SpanBVHNode &ln(nodeArr[leftIdx]);
+            const SpanBVHNode &rn(nodeArr[rightIdx]);
+            const float dL(PointBoxDistSq6(qx, qy, qz, ln.minX, ln.minY, ln.minZ, ln.maxX, ln.maxY, ln.maxZ));
+            const float dR(PointBoxDistSq6(qx, qy, qz, rn.minX, rn.minY, rn.minZ, rn.maxX, rn.maxY, rn.maxZ));
+
+            if (dR <= maxDistSq)
+                stack[sp++] = rightIdx;
+            if (dL <= maxDistSq)
+                stack[sp++] = leftIdx;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 CartesianVector ConeClusteringAlgorithm::LayerSpan::GetCentroid() const
 {
     const float invDenom(static_cast<float>(count));
@@ -32,7 +210,7 @@ CartesianVector ConeClusteringAlgorithm::LayerSpan::GetCentroid() const
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 ConeClusteringAlgorithm::ClusterState::ClusterState() :
-    pCluster(nullptr),
+    pTrackSeed(nullptr),
     pFirstHit(nullptr),
     fitResult(),
     nCaloHits(0u),
@@ -57,7 +235,7 @@ ConeClusteringAlgorithm::ClusterState::ClusterState() :
 
 void ConeClusteringAlgorithm::ClusterState::Reset()
 {
-    pCluster = nullptr;
+    pTrackSeed = nullptr;
     pFirstHit = nullptr;
     fitResult.Reset();
     nCaloHits = 0u;
@@ -76,6 +254,7 @@ void ConeClusteringAlgorithm::ClusterState::Reset()
     trackLikeBits[2] = 0ULL;
     trackLikeBits[3] = 0ULL;
     trackLikeExtra.clear();
+    hitCaloHits.clear();
     hitPositions.clear();
     layerSpans.clear();
     cachedFitPoints.clear();
@@ -98,6 +277,7 @@ void ConeClusteringAlgorithm::ClusterState::RecordHit(const HitEvalContext &ctx)
 
     hadronicEnergy += pHit->GetHadronicEnergy();
 
+    hitCaloHits.push_back(pHit);
     const uint32_t posIdx(static_cast<uint32_t>(hitPositions.size()));
     hitPositions.push_back(pos);
 
@@ -380,29 +560,30 @@ StatusCode ConeClusteringAlgorithm::Run()
     if (0 != m_clusterSeedStrategy)
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pTrackList));
 
-    std::vector<HitKDNode4D> &hitNodes4D(m_workspace.hitNodes4D);
     std::vector<const CaloHit *> &selectableHits(m_workspace.selectableHits);
     std::vector<HitEvalContext> &hitContexts(m_workspace.hitContexts);
-    ClusterVector &clusterVector(m_workspace.clusterVector);
     ClusterStatePool &clusterStates(m_workspace.clusterStates);
 
-    hitNodes4D.clear();
     selectableHits.clear();
     hitContexts.clear();
-    clusterVector.clear();
     clusterStates.clear();
     m_tracksKdTree.clear();
-    m_hitsKdTree.clear();
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+    m_workspace.hitNodes4D.clear();
+    m_workspace.hitsKdTree.clear();
+    m_workspace.nAvailHits4D = 0u;
+    m_workspace.hitsKdTreeBuilt = false;
+#endif
 
     const size_t nInputHits(pCaloHitList->size());
     selectableHits.reserve(nInputHits);
     hitContexts.reserve(nInputHits);
-    hitNodes4D.reserve(nInputHits);
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+    m_workspace.hitNodes4D.reserve(nInputHits);
+#endif
 
-    std::array<float, 4> minpos4{ {0.f, 0.f, 0.f, 0.f} }, maxpos4{ {0.f, 0.f, 0.f, 0.f} };
     unsigned int minPseudoLayer(std::numeric_limits<unsigned int>::max());
     unsigned int maxPseudoLayer(0u);
-    unsigned int nAvailHits(0u);
 
     for (const CaloHit *const pCaloHit : *pCaloHitList)
     {
@@ -410,53 +591,55 @@ StatusCode ConeClusteringAlgorithm::Run()
             continue;
 
         const unsigned int pseudoLayer(pCaloHit->GetPseudoLayer());
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
         int32_t selId(-1);
+#endif
 
         if ((m_shouldUseIsolatedHits || !pCaloHit->IsIsolated()) &&
             (!m_shouldUseOnlyECalHits || (ECAL == pCaloHit->GetHitType())))
         {
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
             selId = static_cast<int32_t>(selectableHits.size());
+#endif
             selectableHits.push_back(pCaloHit);
             hitContexts.push_back(this->MakeHitEvalContext(pCaloHit));
             if (pseudoLayer < minPseudoLayer) minPseudoLayer = pseudoLayer;
             if (pseudoLayer > maxPseudoLayer) maxPseudoLayer = pseudoLayer;
         }
 
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
         const CartesianVector &pos(pCaloHit->GetPositionVector());
         const float layerF(static_cast<float>(pseudoLayer));
-        hitNodes4D.emplace_back(selId, pos.GetX(), pos.GetY(), pos.GetZ(), layerF);
+        m_workspace.hitNodes4D.emplace_back(selId, pos.GetX(), pos.GetY(), pos.GetZ(), layerF);
 
-        if (0u == nAvailHits)
+        if (0u == m_workspace.nAvailHits4D)
         {
-            minpos4[0] = pos.GetX(); minpos4[1] = pos.GetY(); minpos4[2] = pos.GetZ(); minpos4[3] = layerF;
-            maxpos4[0] = pos.GetX(); maxpos4[1] = pos.GetY(); maxpos4[2] = pos.GetZ(); maxpos4[3] = layerF;
+            m_workspace.minpos4[0] = pos.GetX(); m_workspace.minpos4[1] = pos.GetY(); m_workspace.minpos4[2] = pos.GetZ(); m_workspace.minpos4[3] = layerF;
+            m_workspace.maxpos4[0] = pos.GetX(); m_workspace.maxpos4[1] = pos.GetY(); m_workspace.maxpos4[2] = pos.GetZ(); m_workspace.maxpos4[3] = layerF;
         }
         else
         {
-            minpos4[0] = std::min(pos.GetX(), minpos4[0]);
-            minpos4[1] = std::min(pos.GetY(), minpos4[1]);
-            minpos4[2] = std::min(pos.GetZ(), minpos4[2]);
-            minpos4[3] = std::min(layerF, minpos4[3]);
-            maxpos4[0] = std::max(pos.GetX(), maxpos4[0]);
-            maxpos4[1] = std::max(pos.GetY(), maxpos4[1]);
-            maxpos4[2] = std::max(pos.GetZ(), maxpos4[2]);
-            maxpos4[3] = std::max(layerF, maxpos4[3]);
+            m_workspace.minpos4[0] = std::min(pos.GetX(), m_workspace.minpos4[0]);
+            m_workspace.minpos4[1] = std::min(pos.GetY(), m_workspace.minpos4[1]);
+            m_workspace.minpos4[2] = std::min(pos.GetZ(), m_workspace.minpos4[2]);
+            m_workspace.minpos4[3] = std::min(layerF, m_workspace.minpos4[3]);
+            m_workspace.maxpos4[0] = std::max(pos.GetX(), m_workspace.maxpos4[0]);
+            m_workspace.maxpos4[1] = std::max(pos.GetY(), m_workspace.maxpos4[1]);
+            m_workspace.maxpos4[2] = std::max(pos.GetZ(), m_workspace.maxpos4[2]);
+            m_workspace.maxpos4[3] = std::max(layerF, m_workspace.maxpos4[3]);
         }
-
-        ++nAvailHits;
+        ++m_workspace.nAvailHits4D;
+#endif
     }
 
     if (selectableHits.empty())
     {
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->SeedClustersAndBuildTrackKDTree(pTrackList, clusterVector, clusterStates));
-        m_tracksKdTree.clear();
-        return this->RemoveEmptyClusters(clusterVector, clusterStates);
+        if ((0 != m_clusterSeedStrategy) && (nullptr == pTrackList))
+            return STATUS_CODE_FAILURE;
+        return STATUS_CODE_SUCCESS;
     }
 
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->SeedClustersAndBuildTrackKDTree(pTrackList, clusterVector, clusterStates));
-
-    const KDTreeTesseract hitsBoundingRegion(minpos4[0], maxpos4[0], minpos4[1], maxpos4[1], minpos4[2], maxpos4[2], minpos4[3], maxpos4[3]);
-    m_hitsKdTree.build(hitNodes4D, hitsBoundingRegion);
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->SeedClustersAndBuildTrackKDTree(pTrackList, clusterStates));
 
     const unsigned int layerSpan(maxPseudoLayer - minPseudoLayer + 1u);
     std::vector<std::vector<uint32_t> > &layerSelectableIds(m_workspace.layerSelectableIds);
@@ -478,18 +661,18 @@ StatusCode ConeClusteringAlgorithm::Run()
     if (selHitLocalIdx.size() < nSel)
         selHitLocalIdx.resize(nSel, -1);
 
-    std::vector<HitClusterKDTree3D> &layerClusteredTrees(m_workspace.layerClusteredTrees);
-    if (layerClusteredTrees.size() < layerSpan)
-        layerClusteredTrees.resize(layerSpan);
+    std::vector<LayerSpanIndex> &layerSpanIndices(m_workspace.layerSpanIndices);
+    if (layerSpanIndices.size() < layerSpan)
+        layerSpanIndices.resize(layerSpan);
     for (unsigned int offset = 0; offset < layerSpan; ++offset)
-        layerClusteredTrees[offset].clear();
+        layerSpanIndices[offset].clear();
 
     std::vector<uint32_t> &seenStamp(m_workspace.seenStamp);
     seenStamp.assign(clusterStates.size(), 0u);
     uint32_t curStamp(0u);
 
-    std::vector<HitClusterKDNode3D> &clusteredLayerNodes(m_workspace.clusteredLayerNodes);
     const bool trackHistoryActive(m_shouldUseTrackSeed && !m_shouldFollowInitialDirection && (m_maxLayersToTrackLikeHit > 0u));
+    int maxTrackLikeLayer(-1);
 
     for (unsigned int offset = 0; offset < layerSpan; ++offset)
     {
@@ -501,29 +684,39 @@ StatusCode ConeClusteringAlgorithm::Run()
 
         this->UpdateClusterFitResults(clusterStates);
 
-        const StatusCode statusPrev(this->FindHitsInPreviousLayers(pseudoLayer, minPseudoLayer, layerSelIds, curStamp));
+        const StatusCode statusPrev(this->FindHitsInPreviousLayers(pseudoLayer, minPseudoLayer, maxTrackLikeLayer, layerSelIds, curStamp));
         if (STATUS_CODE_SUCCESS != statusPrev)
         {
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+            m_workspace.hitsKdTree.clear();
+#endif
             m_tracksKdTree.clear();
-            m_hitsKdTree.clear();
             return statusPrev;
         }
 
         const StatusCode statusSame(this->FindHitsInSameLayer(pseudoLayer, layerSelIds, curStamp));
         if (STATUS_CODE_SUCCESS != statusSame)
         {
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+            m_workspace.hitsKdTree.clear();
+#endif
             m_tracksKdTree.clear();
-            m_hitsKdTree.clear();
             return statusSame;
         }
 
-        // Build per-layer 3D tree of clustered hits and update track-like hit flags for subsequent layers
+        // Build compact per-(cluster, layer) Span BVH + track-like hit flags for subsequent layers
         if (pseudoLayer < maxPseudoLayer)
         {
-            clusteredLayerNodes.clear();
-            clusteredLayerNodes.reserve(layerSelIds.size());
-            std::array<float, 3> lmin{ {0.f, 0.f, 0.f} }, lmax{ {0.f, 0.f, 0.f} };
-            unsigned int nClusteredInLayer(0u);
+            if (seenStamp.size() < clusterStates.size())
+                seenStamp.resize(clusterStates.size(), 0u);
+            if (++curStamp == 0u)
+            {
+                std::fill(seenStamp.begin(), seenStamp.end(), 0u);
+                curStamp = 1u;
+            }
+
+            LayerSpanIndex &spanIdx(layerSpanIndices[offset]);
+            spanIdx.clear();
 
             for (size_t li = 0, liEnd = layerSelIds.size(); li < liEnd; ++li)
             {
@@ -532,65 +725,63 @@ StatusCode ConeClusteringAlgorithm::Run()
                 if (cid < 0)
                     continue;
 
-                const HitEvalContext &ctx(hitContexts[selId]);
-                const CartesianVector &pos(ctx.hitPosition);
-                clusteredLayerNodes.emplace_back(static_cast<uint32_t>(cid), pos.GetX(), pos.GetY(), pos.GetZ());
+                const uint32_t ucid(static_cast<uint32_t>(cid));
+                ClusterState &st(clusterStates[ucid]);
 
-                if (0u == nClusteredInLayer)
+                if (seenStamp[ucid] != curStamp)
                 {
-                    lmin[0] = pos.GetX(); lmin[1] = pos.GetY(); lmin[2] = pos.GetZ();
-                    lmax[0] = pos.GetX(); lmax[1] = pos.GetY(); lmax[2] = pos.GetZ();
+                    seenStamp[ucid] = curStamp;
+                    const LayerSpan &ls(st.layerSpans.back());
+                    SpanLeaf lf;
+                    lf.cid = ucid;
+                    lf.flags = 0u;
+                    lf.reserved = 0u;
+                    lf.minX = ls.minX; lf.minY = ls.minY; lf.minZ = ls.minZ;
+                    lf.maxX = ls.maxX; lf.maxY = ls.maxY; lf.maxZ = ls.maxZ;
+                    lf.u1x = 0.f; lf.u1y = 0.f; lf.u1z = 0.f;
+                    lf.u2x = 0.f; lf.u2y = 0.f; lf.u2z = 0.f;
+                    lf.pad = 0.f;
+                    spanIdx.leaves.push_back(lf);
                 }
-                else
-                {
-                    lmin[0] = std::min(pos.GetX(), lmin[0]);
-                    lmin[1] = std::min(pos.GetY(), lmin[1]);
-                    lmin[2] = std::min(pos.GetZ(), lmin[2]);
-                    lmax[0] = std::max(pos.GetX(), lmax[0]);
-                    lmax[1] = std::max(pos.GetY(), lmax[1]);
-                    lmax[2] = std::max(pos.GetZ(), lmax[2]);
-                }
-                ++nClusteredInLayer;
 
-                if (trackHistoryActive)
+                if (trackHistoryActive && st.isTrackSeeded && !st.HasTrackLikeHitInLayer(pseudoLayer))
                 {
-                    ClusterState &st(clusterStates[static_cast<size_t>(cid)]);
-                    if (st.isTrackSeeded && !st.HasTrackLikeHitInLayer(pseudoLayer))
+                    const HitEvalContext &ctx(hitContexts[selId]);
+                    float tempDistance(std::numeric_limits<float>::max());
+                    const StatusCode tkSc(this->GetDistanceToTrackSeed(st, ctx.hitPosition, ctx.isFine, ctx.cellLengthScale, tempDistance));
+                    if ((STATUS_CODE_SUCCESS != tkSc) && (STATUS_CODE_UNCHANGED != tkSc))
                     {
-                        float tempDistance(std::numeric_limits<float>::max());
-                        const StatusCode tkSc(this->GetDistanceToTrackSeed(st, pos, ctx.isFine, ctx.cellLengthScale, tempDistance));
-                        if ((STATUS_CODE_SUCCESS != tkSc) && (STATUS_CODE_UNCHANGED != tkSc))
-                        {
-                            m_tracksKdTree.clear();
-                            m_hitsKdTree.clear();
-                            return tkSc;
-                        }
-                        if ((STATUS_CODE_SUCCESS == tkSc) && (tempDistance < m_genericDistanceCut))
-                            st.SetTrackLikeHitInLayer(pseudoLayer);
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+                        m_workspace.hitsKdTree.clear();
+#endif
+                        m_tracksKdTree.clear();
+                        return tkSc;
+                    }
+                    if ((STATUS_CODE_SUCCESS == tkSc) && (tempDistance < m_genericDistanceCut))
+                    {
+                        st.SetTrackLikeHitInLayer(pseudoLayer);
+                        if (static_cast<int>(pseudoLayer) > maxTrackLikeLayer)
+                            maxTrackLikeLayer = static_cast<int>(pseudoLayer);
                     }
                 }
             }
 
-            if (nClusteredInLayer > 0u)
-            {
-                const KDTreeCube layerBounds(lmin[0], lmax[0], lmin[1], lmax[1], lmin[2], lmax[2]);
-                layerClusteredTrees[offset].build(clusteredLayerNodes, layerBounds);
-            }
+            spanIdx.Build();
         }
     }
 
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->RemoveEmptyClusters(clusterVector, clusterStates));
-
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+    m_workspace.hitsKdTree.clear();
+#endif
     m_tracksKdTree.clear();
-    m_hitsKdTree.clear();
 
-    return STATUS_CODE_SUCCESS;
+    return this->MaterializeClusters(clusterStates);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 StatusCode ConeClusteringAlgorithm::SeedClustersAndBuildTrackKDTree(const TrackList *const pTrackList,
-    ClusterVector &clusterVector, ClusterStatePool &clusterStates)
+    ClusterStatePool &clusterStates)
 {
     m_tracksKdTree.clear();
 
@@ -604,11 +795,11 @@ StatusCode ConeClusteringAlgorithm::SeedClustersAndBuildTrackKDTree(const TrackL
     trackNodes.clear();
     const size_t nTracks(pTrackList->size());
     trackNodes.reserve(nTracks);
-    clusterVector.reserve(nTracks);
     clusterStates.reserve(nTracks);
 
     std::array<float, 3> tmin{ {0.f, 0.f, 0.f} }, tmax{ {0.f, 0.f, 0.f} };
     unsigned int nFormTracks(0u);
+    int32_t nextSeedCid(0);
 
     for (TrackList::const_iterator iter = pTrackList->begin(), iterEnd = pTrackList->end(); iter != iterEnd; ++iter)
     {
@@ -626,29 +817,21 @@ StatusCode ConeClusteringAlgorithm::SeedClustersAndBuildTrackKDTree(const TrackL
             useTrack = true;
         }
 
-        int32_t clusterId(-1);
-        if (useTrack)
-        {
-            const Cluster *pCluster = nullptr;
-            PandoraContentApi::Cluster::Parameters parameters;
-            parameters.m_pTrack = pTrack;
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
+        if (!useTrack)
+            continue;
 
-            clusterId = static_cast<int32_t>(clusterVector.size());
-            clusterVector.push_back(pCluster);
+        const int32_t clusterId(nextSeedCid++);
+        const TrackState &trackState(pTrack->GetTrackStateAtCalorimeter());
+        ClusterState &st(clusterStates.alloc());
+        st.pTrackSeed = pTrack;
+        st.isTrackSeeded = true;
+        st.trackSeedEnergy = pTrack->GetEnergyAtDca();
+        st.trackSeedPos = trackState.GetPosition();
+        st.trackDirection = trackState.GetMomentum().GetUnitVector();
+        st.initialDirection = st.trackDirection;
+        st.initialDirDirty = false;
 
-            const TrackState &trackState(pTrack->GetTrackStateAtCalorimeter());
-            ClusterState &st(clusterStates.alloc());
-            st.pCluster = pCluster;
-            st.isTrackSeeded = true;
-            st.trackSeedEnergy = pTrack->GetEnergyAtDca();
-            st.trackSeedPos = trackState.GetPosition();
-            st.trackDirection = trackState.GetMomentum().GetUnitVector();
-            st.initialDirection = st.trackDirection;
-            st.initialDirDirty = false;
-        }
-
-        const CartesianVector &pos(pTrack->GetTrackStateAtCalorimeter().GetPosition());
+        const CartesianVector &pos(st.trackSeedPos);
         trackNodes.emplace_back(clusterId, pos.GetX(), pos.GetY(), pos.GetZ());
 
         if (0u == nFormTracks)
@@ -671,6 +854,8 @@ StatusCode ConeClusteringAlgorithm::SeedClustersAndBuildTrackKDTree(const TrackL
 
     if (nFormTracks > 0u)
     {
+        m_workspace.tkBoundsMin = tmin;
+        m_workspace.tkBoundsMax = tmax;
         const KDTreeCube tracksBoundingRegion(tmin[0], tmax[0], tmin[1], tmax[1], tmin[2], tmax[2]);
         m_tracksKdTree.build(trackNodes, tracksBoundingRegion);
     }
@@ -791,14 +976,58 @@ void ConeClusteringAlgorithm::UpdateClusterFitResults(ClusterStatePool &clusterS
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
+void ConeClusteringAlgorithm::RefreshSpanIndexDirections(LayerSpanIndex &spanIdx, const ClusterStatePool &clusterStates,
+    const unsigned int searchLayer) const
+{
+    SpanLeaf *const leafArr(spanIdx.leaves.data());
+    const size_t nLeaves(spanIdx.leaves.size());
+    for (size_t i = 0; i < nLeaves; ++i)
+    {
+        SpanLeaf &lf(leafArr[i]);
+        const ClusterState &st(clusterStates[lf.cid]);
+        const bool useTrackSeed(m_shouldUseTrackSeed && st.isTrackSeeded);
+        if (useTrackSeed && (searchLayer <= m_trackSeedCutOffLayer))
+        {
+            lf.flags = 1u;
+            continue;
+        }
+
+        const bool fitOk(st.fitResult.IsFitSuccessful());
+        const CartesianVector &initialDir(st.GetInitialDirection());
+        const bool followInit(m_shouldFollowInitialDirection && st.isTrackSeeded && (searchLayer > m_trackSeedCutOffLayer));
+
+        if (!fitOk)
+        {
+            lf.u1x = initialDir.GetX();
+            lf.u1y = initialDir.GetY();
+            lf.u1z = initialDir.GetZ();
+            lf.flags = followInit ? 8u : 0u;
+        }
+        else
+        {
+            const CartesianVector &fitDir(st.fitResult.GetDirection());
+            const bool mipScale5(st.isTrackSeeded && (st.fitResult.GetChi2() < m_mipTrackChi2Cut));
+            lf.u1x = fitDir.GetX();
+            lf.u1y = fitDir.GetY();
+            lf.u1z = fitDir.GetZ();
+            lf.u2x = initialDir.GetX();
+            lf.u2y = initialDir.GetY();
+            lf.u2z = initialDir.GetZ();
+            lf.flags = static_cast<uint16_t>(2u | (mipScale5 ? 4u : 0u) | (followInit ? 16u : 0u));
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int pseudoLayer, const unsigned int minPseudoLayer,
-    const std::vector<uint32_t> &layerSelIds, uint32_t &curStamp)
+    const int maxTrackLikeLayer, const std::vector<uint32_t> &layerSelIds, uint32_t &curStamp)
 {
     if (0u == pseudoLayer)
         return STATUS_CODE_SUCCESS;
 
     const std::vector<HitEvalContext> &hitContexts(m_workspace.hitContexts);
-    const std::vector<HitClusterKDTree3D> &layerClusteredTrees(m_workspace.layerClusteredTrees);
+    std::vector<LayerSpanIndex> &layerSpanIndices(m_workspace.layerSpanIndices);
     std::vector<int32_t> &selHitClusterId(m_workspace.selHitClusterId);
     ClusterStatePool &clusterStates(m_workspace.clusterStates);
     std::vector<uint32_t> &seenStamp(m_workspace.seenStamp);
@@ -806,12 +1035,25 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
     std::vector<uint32_t> &nearbyTrackClusterIds(m_workspace.nearbyTrackClusterIds);
     std::vector<uint32_t> &nearbyClusterIds(m_workspace.nearbyClusterIds);
 
+    const unsigned int maxStepBack(std::max(m_layersToStepBackFine, m_layersToStepBackCoarse));
+    for (unsigned int sb = 1u; (sb <= maxStepBack) && (sb <= pseudoLayer); ++sb)
+    {
+        const unsigned int sLayer(pseudoLayer - sb);
+        if (sLayer >= minPseudoLayer)
+        {
+            LayerSpanIndex &spanIdx(layerSpanIndices[sLayer - minPseudoLayer]);
+            if (!spanIdx.empty())
+                this->RefreshSpanIndexDirections(spanIdx, clusterStates, sLayer);
+        }
+    }
+
     const float maxTrackSeedSeparation(std::sqrt(m_maxTrackSeedSeparation2) * 1.0001f + 1e-3f);
     const float maxConeSep(std::sqrt(m_coneApproachMaxSeparation2));
     const float maxConeSepBound(maxConeSep * 1.0001f + 1e-3f);
     const float maxAbsClusterDirProj(std::max(std::fabs(m_maxClusterDirProjection), std::fabs(m_minClusterDirProjection)));
     const float maxProj(std::min(maxAbsClusterDirProj, maxConeSep));
     const bool hasTracksTree(!m_tracksKdTree.empty());
+    const bool zeroCosAngleCut(0.f == m_minHitClusterCosAngle);
 
     if (seenStamp.size() < clusterStates.size())
         seenStamp.resize(clusterStates.size(), 0u);
@@ -828,11 +1070,27 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
         if (0u == layersToStepBack)
             continue;
 
+        const unsigned int minSearchLayer((pseudoLayer > layersToStepBack) ? (pseudoLayer - layersToStepBack) : 0u);
+        const bool canNeedTrackTree = hasTracksTree && (
+            (0u == minSearchLayer) ||
+            (minSearchLayer < m_firstLayer) ||
+            (m_shouldUseTrackSeed && (minSearchLayer <= m_trackSeedCutOffLayer)) ||
+            (m_shouldUseTrackSeed && !m_shouldFollowInitialDirection && (
+                (minSearchLayer < m_maxLayersToTrackSeed) ||
+                ((m_maxLayersToTrackLikeHit > 0u) && (maxTrackLikeLayer >= 0) &&
+                 (static_cast<int>(minSearchLayer) <= (maxTrackLikeLayer + static_cast<int>(m_maxLayersToTrackLikeHit))))
+            ))
+        );
+
+        const float qx(ctx.hitPosition.GetX());
+        const float qy(ctx.hitPosition.GetY());
+        const float qz(ctx.hitPosition.GetZ());
+
         nearbyTrackClusterIds.clear();
-        if (hasTracksTree)
+        if (canNeedTrackTree)
         {
             float tkSearchWidth(maxTrackSeedSeparation);
-            if ((pseudoLayer <= layersToStepBack) || (pseudoLayer < (m_firstLayer + layersToStepBack)))
+            if ((0u == minSearchLayer) || (minSearchLayer < m_firstLayer))
             {
                 const float seedPerp((m_genericDistanceCut * 1.0002f + 1e-4f) * (maxProj * ctx.tanConeAngle + ctx.conePadTerm));
                 const float seedConeRad(std::min(maxConeSepBound, std::sqrt(maxProj * maxProj + seedPerp * seedPerp) * 1.001f + 1e-3f));
@@ -840,18 +1098,50 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
                     tkSearchWidth = seedConeRad;
             }
 
-            const KDTreeCube searchRegionTks(build_3d_kd_search_region(ctx.hitPosition, tkSearchWidth, tkSearchWidth, tkSearchWidth));
-            foundTracks.clear();
-            m_tracksKdTree.search(searchRegionTks, foundTracks);
-            for (size_t ti = 0, tiEnd = foundTracks.size(); ti < tiEnd; ++ti)
+            const std::array<float, 3> &tkMin(m_workspace.tkBoundsMin);
+            const std::array<float, 3> &tkMax(m_workspace.tkBoundsMax);
+            if (((qx + tkSearchWidth) >= tkMin[0]) && ((qx - tkSearchWidth) <= tkMax[0]) &&
+                ((qy + tkSearchWidth) >= tkMin[1]) && ((qy - tkSearchWidth) <= tkMax[1]) &&
+                ((qz + tkSearchWidth) >= tkMin[2]) && ((qz - tkSearchWidth) <= tkMax[2]))
             {
-                const int32_t cid(foundTracks[ti].data);
-                if (cid >= 0)
+                const KDTreeCube searchRegionTks(build_3d_kd_search_region(ctx.hitPosition, tkSearchWidth, tkSearchWidth, tkSearchWidth));
+                foundTracks.clear();
+                m_tracksKdTree.search(searchRegionTks, foundTracks);
+
+                const float tkSearchWidthSq((tkSearchWidth * tkSearchWidth) + 1.f);
+                const bool requireOccupiedLayer(minSearchLayer >= m_firstLayer);
+                const bool onlyTrackLikeHistory(requireOccupiedLayer &&
+                    (!m_shouldUseTrackSeed || (minSearchLayer > m_trackSeedCutOffLayer)) &&
+                    (minSearchLayer >= m_maxLayersToTrackSeed));
+                const int histStartLayer(std::max(0, static_cast<int>(minSearchLayer) - static_cast<int>(m_maxLayersToTrackLikeHit)));
+                const int histEndLayer(static_cast<int>(pseudoLayer) - 1);
+
+                for (size_t ti = 0, tiEnd = foundTracks.size(); ti < tiEnd; ++ti)
+                {
+                    const int32_t cid(foundTracks[ti].data);
+                    if (cid < 0)
+                        continue;
+
+                    const ClusterState &st(clusterStates[static_cast<uint32_t>(cid)]);
+                    if (requireOccupiedLayer && (st.layerSpans.empty() || (st.layerSpans.back().layer < minSearchLayer)))
+                        continue;
+
+                    if ((ctx.hitPosition - st.trackSeedPos).GetMagnitudeSquared() > tkSearchWidthSq)
+                        continue;
+
+                    if (onlyTrackLikeHistory && !st.HasTrackLikeHitInRange(histStartLayer, histEndLayer))
+                        continue;
+
                     nearbyTrackClusterIds.push_back(static_cast<uint32_t>(cid));
+                }
             }
         }
 
-        const float queryPt[3] = { ctx.hitPosition.GetX(), ctx.hitPosition.GetY(), ctx.hitPosition.GetZ() };
+        const float ex(ctx.expectedDirection.GetX());
+        const float ey(ctx.expectedDirection.GetY());
+        const float ez(ctx.expectedDirection.GetZ());
+        const bool canFilterCone((ctx.tanConeAngle >= 0.f) && (ctx.conePadTerm >= 1e-4f));
+        const bool hasNearbyTracks(!nearbyTrackClusterIds.empty());
 
         int32_t bestClusterId(-1);
         float bestClusterEnergy(0.f);
@@ -860,28 +1150,32 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
         for (unsigned int stepBackLayer = 1u; (stepBackLayer <= layersToStepBack) && (stepBackLayer <= pseudoLayer); ++stepBackLayer)
         {
             const unsigned int searchLayer(pseudoLayer - stepBackLayer);
-            if (++curStamp == 0u)
-            {
-                std::fill(seenStamp.begin(), seenStamp.end(), 0u);
-                curStamp = 1u;
-            }
             nearbyClusterIds.clear();
 
-            const bool allowSeedOnly((0u == searchLayer) || (searchLayer < m_firstLayer));
-            for (size_t ti = 0, tiEnd = nearbyTrackClusterIds.size(); ti < tiEnd; ++ti)
+            if (hasNearbyTracks)
             {
-                const uint32_t cid(nearbyTrackClusterIds[ti]);
-                if ((seenStamp[cid] != curStamp) && (allowSeedOnly || clusterStates[cid].HasLayer(searchLayer)))
+                if (++curStamp == 0u)
                 {
-                    seenStamp[cid] = curStamp;
-                    nearbyClusterIds.push_back(cid);
+                    std::fill(seenStamp.begin(), seenStamp.end(), 0u);
+                    curStamp = 1u;
+                }
+
+                const bool allowSeedOnly((0u == searchLayer) || (searchLayer < m_firstLayer));
+                for (size_t ti = 0, tiEnd = nearbyTrackClusterIds.size(); ti < tiEnd; ++ti)
+                {
+                    const uint32_t cid(nearbyTrackClusterIds[ti]);
+                    if ((seenStamp[cid] != curStamp) && (allowSeedOnly || clusterStates[cid].HasLayer(searchLayer)))
+                    {
+                        seenStamp[cid] = curStamp;
+                        nearbyClusterIds.push_back(cid);
+                    }
                 }
             }
 
             if (searchLayer >= minPseudoLayer)
             {
-                const HitClusterKDTree3D &layerTree(layerClusteredTrees[searchLayer - minPseudoLayer]);
-                if (!layerTree.empty())
+                const LayerSpanIndex &spanIdx(layerSpanIndices[searchLayer - minPseudoLayer]);
+                if (!spanIdx.empty())
                 {
                     float maxPossibleRaw(0.f);
                     if (m_shouldFollowInitialDirection)
@@ -900,27 +1194,76 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
                     const float maxPerp(maxPossibleRaw * (maxProj * ctx.tanConeAngle + ctx.conePadTerm));
                     const float coneSearchRadius(std::min(maxConeSepBound,
                         std::sqrt(maxProj * maxProj + maxPerp * maxPerp) * 1.001f + 1e-3f));
-                    float coneSearchRadiusSq(coneSearchRadius * coneSearchRadius);
-                    const KDTreeCube searchRegionHits(build_3d_kd_search_region(ctx.hitPosition,
-                        coneSearchRadius, coneSearchRadius, coneSearchRadius));
+                    const float coneSearchRadiusSq(coneSearchRadius * coneSearchRadius);
 
-                    layerTree.searchRadiusBox(searchRegionHits, queryPt, coneSearchRadiusSq, [&](const HitClusterKDNode3D &node)
+                    const float rawUnscaled(smallestGenericDistance * 1.0002f + 1e-4f);
+                    const float rawInit5(smallestGenericDistance * 5.001f + 1e-3f);
+                    const float rawMip5(std::min(m_genericDistanceCut * 1.0002f + 1e-4f, rawInit5));
+
+                    auto passesLeafCone = [&](const SpanLeaf &lf, const float boxDistSq) -> bool
                     {
-                        const uint32_t cid(node.data);
-                        if (seenStamp[cid] == curStamp)
-                            return;
+                        if (!canFilterCone || (0u != (lf.flags & 1u)))
+                            return true;
 
-                        const float dx(node.dims[0] - queryPt[0]);
-                        const float dy(node.dims[1] - queryPt[1]);
-                        const float dz(node.dims[2] - queryPt[2]);
-                        if ((dx * dx + dy * dy + dz * dz) > coneSearchRadiusSq)
-                            return;
+                        if (zeroCosAngleCut && (((ex * lf.u1x) + (ey * lf.u1y) + (ez * lf.u1z)) < -1e-4f))
+                            return false;
 
-                        seenStamp[cid] = curStamp;
-                        nearbyClusterIds.push_back(cid);
-                    });
+                        const float dxLo(qx - lf.maxX), dxHi(qx - lf.minX);
+                        const float dyLo(qy - lf.maxY), dyHi(qy - lf.minY);
+                        const float dzLo(qz - lf.maxZ), dzHi(qz - lf.minZ);
+
+                        auto testDir = [&](const float ux, const float uy, const float uz, const float rawBound) -> bool
+                        {
+                            const float dAlongLo((ux >= 0.f ? ux * dxLo : ux * dxHi) + (uy >= 0.f ? uy * dyLo : uy * dyHi) + (uz >= 0.f ? uz * dzLo : uz * dzHi));
+                            const float dAlongHi((ux >= 0.f ? ux * dxHi : ux * dxLo) + (uy >= 0.f ? uy * dyHi : uy * dyLo) + (uz >= 0.f ? uz * dzHi : uz * dzLo));
+                            if (((dAlongHi + 0.1f) <= m_minClusterDirProjection) || ((dAlongLo - 0.1f) >= m_maxClusterDirProjection))
+                                return false;
+
+                            const float clampedLo(std::max(m_minClusterDirProjection, dAlongLo - 0.1f));
+                            const float clampedHi(std::min(m_maxClusterDirProjection, dAlongHi + 0.1f));
+                            const float maxAbsAlong(std::max(std::fabs(clampedLo), std::fabs(clampedHi)));
+                            const float spanMaxPerp(rawBound * (maxAbsAlong * ctx.tanConeAngle + ctx.conePadTerm));
+                            return (boxDistSq <= ((maxAbsAlong * maxAbsAlong + spanMaxPerp * spanMaxPerp * 1.0002f) * 1.002f + 0.5f));
+                        };
+
+                        const float r1((0u != (lf.flags & 4u)) ? rawMip5 : ((0u != (lf.flags & 8u)) ? rawInit5 : rawUnscaled));
+                        if (testDir(lf.u1x, lf.u1y, lf.u1z, r1))
+                            return true;
+
+                        if (0u != (lf.flags & 2u))
+                        {
+                            const float r2((0u != (lf.flags & 16u)) ? rawInit5 : rawUnscaled);
+                            if (testDir(lf.u2x, lf.u2y, lf.u2z, r2))
+                                return true;
+                        }
+
+                        return false;
+                    };
+
+                    if (hasNearbyTracks)
+                    {
+                        spanIdx.Query(qx, qy, qz, coneSearchRadiusSq, [&](const SpanLeaf &lf, const float boxDistSq)
+                        {
+                            if ((seenStamp[lf.cid] != curStamp) && passesLeafCone(lf, boxDistSq))
+                            {
+                                seenStamp[lf.cid] = curStamp;
+                                nearbyClusterIds.push_back(lf.cid);
+                            }
+                        });
+                    }
+                    else
+                    {
+                        spanIdx.Query(qx, qy, qz, coneSearchRadiusSq, [&](const SpanLeaf &lf, const float boxDistSq)
+                        {
+                            if (passesLeafCone(lf, boxDistSq))
+                                nearbyClusterIds.push_back(lf.cid);
+                        });
+                    }
                 }
             }
+
+            if (nearbyClusterIds.empty())
+                continue;
 
             if (nearbyClusterIds.size() > 1u)
             {
@@ -955,7 +1298,6 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
             if ((0u == m_clusterFormationStrategy) && (bestClusterId >= 0))
             {
                 ClusterState &bestSt(clusterStates[static_cast<size_t>(bestClusterId)]);
-                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddToCluster(*this, bestSt.pCluster, ctx.pCaloHit));
                 selHitClusterId[selId] = bestClusterId;
                 bestSt.RecordHit(ctx);
                 break;
@@ -965,7 +1307,6 @@ StatusCode ConeClusteringAlgorithm::FindHitsInPreviousLayers(const unsigned int 
         if ((1u == m_clusterFormationStrategy) && (bestClusterId >= 0))
         {
             ClusterState &bestSt(clusterStates[static_cast<size_t>(bestClusterId)]);
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddToCluster(*this, bestSt.pCluster, ctx.pCaloHit));
             selHitClusterId[selId] = bestClusterId;
             bestSt.RecordHit(ctx);
         }
@@ -983,20 +1324,81 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
     if (0u == nLayerHits)
         return STATUS_CODE_SUCCESS;
 
-    const std::vector<HitEvalContext> &hitContexts(m_workspace.hitContexts);
     std::vector<int32_t> &selHitClusterId(m_workspace.selHitClusterId);
+    unsigned int nUnclustered(0u);
+    for (unsigned int i = 0; i < nLayerHits; ++i)
+    {
+        if (selHitClusterId[layerSelIds[i]] < 0)
+            ++nUnclustered;
+    }
+
+    if (0u == nUnclustered)
+        return STATUS_CODE_SUCCESS;
+
+    const std::vector<HitEvalContext> &hitContexts(m_workspace.hitContexts);
     std::vector<int32_t> &selHitLocalIdx(m_workspace.selHitLocalIdx);
-    ClusterVector &clusterVector(m_workspace.clusterVector);
     ClusterStatePool &clusterStates(m_workspace.clusterStates);
     std::vector<uint32_t> &seenStamp(m_workspace.seenStamp);
     std::vector<TrackKDNode3D> &foundTracks(m_workspace.foundTracks);
-    std::vector<HitKDNode4D> &foundHits4D(m_workspace.foundHits4D);
     std::vector<uint32_t> &trackCachePool(m_workspace.trackCachePool);
     std::vector<uint32_t> &hitCachePool(m_workspace.hitCachePool);
     std::vector<uint32_t> &nearbyClusterIds(m_workspace.nearbyClusterIds);
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
+    std::vector<HitKDNode4D> &foundHits4D(m_workspace.foundHits4D);
+    HitKDTree4D &hitsKdTree(m_workspace.hitsKdTree);
+    if (!m_workspace.hitsKdTreeBuilt && (m_workspace.nAvailHits4D > 0u))
+    {
+        const KDTreeTesseract hitsBoundingRegion(m_workspace.minpos4[0], m_workspace.maxpos4[0],
+            m_workspace.minpos4[1], m_workspace.maxpos4[1],
+            m_workspace.minpos4[2], m_workspace.maxpos4[2],
+            m_workspace.minpos4[3], m_workspace.maxpos4[3]);
+        hitsKdTree.build(m_workspace.hitNodes4D, hitsBoundingRegion);
+        m_workspace.hitsKdTreeBuilt = true;
+    }
+#else
+    std::vector<SameLayerKDNode3D> &sameLayerNodes(m_workspace.sameLayerNodes);
+    std::vector<SameLayerKDNode3D> &foundSameLayerHits(m_workspace.foundSameLayerHits);
+    SameLayerKDTree3D &sameLayerTree(m_workspace.sameLayerTree);
+#endif
 
     const float maxTrackSeedSeparation(std::sqrt(m_maxTrackSeedSeparation2));
-    const bool hasTracksTree(!m_tracksKdTree.empty());
+    // Track tree in FindHitsInSameLayer can ONLY contribute when pseudoLayer < m_firstLayer or pseudoLayer <= m_trackSeedCutOffLayer
+    const bool needTrackSearch(!m_tracksKdTree.empty() &&
+        ((0u == pseudoLayer) || (pseudoLayer < m_firstLayer) || (m_shouldUseTrackSeed && (pseudoLayer <= m_trackSeedCutOffLayer))));
+
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+    const bool useSameLayerTree(nLayerHits > 32u);
+    sameLayerTree.clear();
+    if (useSameLayerTree)
+    {
+        sameLayerNodes.clear();
+        sameLayerNodes.reserve(nLayerHits);
+        float minX(0.f), maxX(0.f), minY(0.f), maxY(0.f), minZ(0.f), maxZ(0.f);
+        for (unsigned int i = 0; i < nLayerHits; ++i)
+        {
+            const uint32_t selId(layerSelIds[i]);
+            const CartesianVector &p(hitContexts[selId].hitPosition);
+            sameLayerNodes.emplace_back(selId, p.GetX(), p.GetY(), p.GetZ());
+            if (0u == i)
+            {
+                minX = maxX = p.GetX();
+                minY = maxY = p.GetY();
+                minZ = maxZ = p.GetZ();
+            }
+            else
+            {
+                if (p.GetX() < minX) minX = p.GetX();
+                if (p.GetX() > maxX) maxX = p.GetX();
+                if (p.GetY() < minY) minY = p.GetY();
+                if (p.GetY() > maxY) maxY = p.GetY();
+                if (p.GetZ() < minZ) minZ = p.GetZ();
+                if (p.GetZ() > maxZ) maxZ = p.GetZ();
+            }
+        }
+        const KDTreeCube bounds(minX, maxX, minY, maxY, minZ, maxZ);
+        sameLayerTree.build(sameLayerNodes, bounds);
+    }
+#endif
 
     std::vector<uint8_t> &available(m_workspace.available);
     std::vector<uint8_t> &inWorklist(m_workspace.inWorklist);
@@ -1034,14 +1436,16 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
     std::vector<CacheSlice> &trackSlices(m_workspace.trackSlices);
     std::vector<CacheSlice> &hitSlices(m_workspace.hitSlices);
 
-    tracksCached.assign(nLayerHits, 0u);
+    if (needTrackSearch)
+    {
+        tracksCached.assign(nLayerHits, 0u);
+        if (trackSlices.size() < nLayerHits)
+            trackSlices.resize(nLayerHits, zeroSlice);
+        trackCachePool.clear();
+    }
     hitsCached.assign(nLayerHits, 0u);
-    if (trackSlices.size() < nLayerHits)
-        trackSlices.resize(nLayerHits, zeroSlice);
     if (hitSlices.size() < nLayerHits)
         hitSlices.resize(nLayerHits, zeroSlice);
-
-    trackCachePool.clear();
     hitCachePool.clear();
 
     unsigned int seedCursor(0u);
@@ -1070,8 +1474,7 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
             }
             nearbyClusterIds.clear();
 
-            // Nearby tracks (cached per hitIndex, including empty results)
-            if (hasTracksTree)
+            if (needTrackSearch)
             {
                 if (0u != tracksCached[hitIndex])
                 {
@@ -1115,7 +1518,6 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
                 }
             }
 
-            // Nearby same-layer hits (stored in reverse found_hits order matching std::unordered_multimap::equal_range)
             if (0u != hitsCached[hitIndex])
             {
                 const CacheSlice hs(hitSlices[hitIndex]);
@@ -1134,14 +1536,15 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
             {
                 hitsCached[hitIndex] = 1u;
                 const uint32_t startOff(static_cast<uint32_t>(hitCachePool.size()));
+#ifdef PANDORA_STRICT_BYTE_IDENTICAL
                 const KDTreeTesseract searchRegionHits(build_4d_kd_search_region(ctx.hitPosition, hitSearchWidth,
                     hitSearchWidth, hitSearchWidth, static_cast<float>(pseudoLayer)));
                 foundHits4D.clear();
-                m_hitsKdTree.search(searchRegionHits, foundHits4D);
+                hitsKdTree.search(searchRegionHits, foundHits4D);
 
                 for (int k = static_cast<int>(foundHits4D.size()) - 1; k >= 0; --k)
                 {
-                    const int32_t nbSelId(foundHits4D[k].data);
+                    const int32_t nbSelId(foundHits4D[static_cast<size_t>(k)].data);
                     if (nbSelId >= 0)
                     {
                         hitCachePool.push_back(static_cast<uint32_t>(nbSelId));
@@ -1153,6 +1556,52 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
                         }
                     }
                 }
+#else
+                const float qx(ctx.hitPosition.GetX()), qy(ctx.hitPosition.GetY()), qz(ctx.hitPosition.GetZ());
+
+                if (useSameLayerTree)
+                {
+                    const KDTreeCube searchBox(build_3d_kd_search_region(ctx.hitPosition,
+                        hitSearchWidth, hitSearchWidth, hitSearchWidth));
+                    foundSameLayerHits.clear();
+                    sameLayerTree.search(searchBox, foundSameLayerHits);
+                    for (int k = static_cast<int>(foundSameLayerHits.size()) - 1; k >= 0; --k)
+                    {
+                        const uint32_t nbSelId(foundSameLayerHits[static_cast<size_t>(k)].data);
+                        hitCachePool.push_back(nbSelId);
+                        const int32_t cid(selHitClusterId[nbSelId]);
+                        if ((cid >= 0) && (seenStamp[cid] != curStamp))
+                        {
+                            seenStamp[cid] = curStamp;
+                            nearbyClusterIds.push_back(static_cast<uint32_t>(cid));
+                        }
+                    }
+                }
+                else
+                {
+                    const float minX(qx - hitSearchWidth), maxX(qx + hitSearchWidth);
+                    const float minY(qy - hitSearchWidth), maxY(qy + hitSearchWidth);
+                    const float minZ(qz - hitSearchWidth), maxZ(qz + hitSearchWidth);
+                    for (unsigned int j = 0; j < nLayerHits; ++j)
+                    {
+                        const uint32_t nbSelId(layerSelIds[j]);
+                        const CartesianVector &np(hitContexts[nbSelId].hitPosition);
+                        if ((np.GetX() >= minX) && (np.GetX() <= maxX) &&
+                            (np.GetY() >= minY) && (np.GetY() <= maxY) &&
+                            (np.GetZ() >= minZ) && (np.GetZ() <= maxZ))
+                        {
+                            hitCachePool.push_back(nbSelId);
+                            const int32_t cid(selHitClusterId[nbSelId]);
+                            if ((cid >= 0) && (seenStamp[cid] != curStamp))
+                            {
+                                seenStamp[cid] = curStamp;
+                                nearbyClusterIds.push_back(static_cast<uint32_t>(cid));
+                            }
+                        }
+                    }
+                }
+#endif
+
                 CacheSlice hs;
                 hs.offset = startOff;
                 hs.length = static_cast<uint32_t>(hitCachePool.size()) - startOff;
@@ -1184,6 +1633,9 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
                 const StatusCode gdSc(this->GetGenericDistanceToHit(st, ctx, pseudoLayer, smallestGenericDistance, genericDistance));
                 if ((STATUS_CODE_SUCCESS != gdSc) && (STATUS_CODE_UNCHANGED != gdSc))
                 {
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+                    sameLayerTree.clear();
+#endif
                     for (unsigned int i = 0; i < nLayerHits; ++i)
                         selHitLocalIdx[layerSelIds[i]] = -1;
                     return gdSc;
@@ -1201,14 +1653,6 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
             if (bestClusterId >= 0)
             {
                 ClusterState &bestSt(clusterStates[static_cast<size_t>(bestClusterId)]);
-                const StatusCode addSc(PandoraContentApi::AddToCluster(*this, bestSt.pCluster, ctx.pCaloHit));
-                if (STATUS_CODE_SUCCESS != addSc)
-                {
-                    for (unsigned int i = 0; i < nLayerHits; ++i)
-                        selHitLocalIdx[layerSelIds[i]] = -1;
-                    return addSc;
-                }
-
                 selHitClusterId[selId] = bestClusterId;
                 bestSt.RecordHit(ctx);
                 available[hitIndex] = 0u;
@@ -1237,24 +1681,9 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
         const uint32_t seedSelId(layerSelIds[seedCursor]);
         const HitEvalContext &seedCtx(hitContexts[seedSelId]);
 
-        const Cluster *pCluster = nullptr;
-        PandoraContentApi::Cluster::Parameters parameters;
-        parameters.m_caloHitList.push_back(seedCtx.pCaloHit);
-        const StatusCode createSc(PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
-        if (STATUS_CODE_SUCCESS != createSc)
-        {
-            for (unsigned int i = 0; i < nLayerHits; ++i)
-                selHitLocalIdx[layerSelIds[i]] = -1;
-            return createSc;
-        }
-
-        const int32_t newClusterId(static_cast<int32_t>(clusterVector.size()));
-        clusterVector.push_back(pCluster);
-
+        const int32_t newClusterId(static_cast<int32_t>(clusterStates.size()));
         ClusterState &newSt(clusterStates.alloc());
-        newSt.pCluster = pCluster;
         newSt.RecordHit(seedCtx);
-
         selHitClusterId[seedSelId] = newClusterId;
 
         if (0u != hitsCached[seedCursor])
@@ -1273,6 +1702,9 @@ StatusCode ConeClusteringAlgorithm::FindHitsInSameLayer(const unsigned int pseud
         }
     }
 
+#ifndef PANDORA_STRICT_BYTE_IDENTICAL
+    sameLayerTree.clear();
+#endif
     for (unsigned int i = 0; i < nLayerHits; ++i)
         selHitLocalIdx[layerSelIds[i]] = -1;
 
@@ -1313,49 +1745,89 @@ StatusCode ConeClusteringAlgorithm::GetGenericDistanceToHit(const ClusterState &
 
     if (!useTrackSeed || (searchLayer > m_trackSeedCutOffLayer))
     {
-        const CartesianVector *const layerPositions(&state.hitPositions[pSpan->offset]);
-
         if (searchLayer == ctx.pseudoLayer)
         {
-            return this->GetDistanceToHitInSameLayer(ctx, *pSpan, layerPositions, cutoff, genericDistance);
+            const CartesianVector *const samePositions(&state.hitPositions[pSpan->offset]);
+            return this->GetDistanceToHitInSameLayer(ctx, *pSpan, samePositions, cutoff, genericDistance);
         }
 
-        const float initMaxRaw(followInitialDirection ? (cutoff * 5.001f + 1e-3f) : (cutoff * 1.0001f + 1e-4f));
-        const StatusCode initialStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
-            initialDir, initMaxRaw, initialDirectionDistance));
+        const CartesianVector *const layerPositions(&state.hitPositions[pSpan->offset]);
 
-        if (STATUS_CODE_SUCCESS == initialStatusCode)
+        if (!fitOk)
         {
-            if (followInitialDirection)
-                initialDirectionDistance /= 5.;
-        }
-        else if (STATUS_CODE_UNCHANGED != initialStatusCode)
-        {
-            return initialStatusCode;
-        }
+            const float initMaxRaw(followInitialDirection ? (cutoff * 5.001f + 1e-3f) : (cutoff * 1.0001f + 1e-4f));
+            const StatusCode initialStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
+                initialDir, initMaxRaw, initialDirectionDistance));
 
-        if (fitOk)
-        {
-            const float target(std::min(cutoff, initialDirectionDistance));
-            const float curMaxRaw((state.isTrackSeeded ? std::min(m_genericDistanceCut, target * 5.001f) : target) * 1.0001f + 1e-4f);
-            const StatusCode currentStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
-                state.fitResult.GetDirection(), curMaxRaw, currentDirectionDistance));
-
-            if (STATUS_CODE_SUCCESS == currentStatusCode)
+            if (STATUS_CODE_SUCCESS == initialStatusCode)
             {
-                if ((currentDirectionDistance < m_genericDistanceCut) && state.isTrackSeeded)
-                {
-                    try
-                    {
-                        if (state.fitResult.GetChi2() < m_mipTrackChi2Cut)
-                            currentDirectionDistance /= 5.;
-                    }
-                    catch (StatusCodeException &) {}
-                }
+                if (followInitialDirection)
+                    initialDirectionDistance /= 5.;
             }
-            else if (STATUS_CODE_UNCHANGED != currentStatusCode)
+            else if (STATUS_CODE_UNCHANGED != initialStatusCode)
             {
-                return currentStatusCode;
+                return initialStatusCode;
+            }
+        }
+        else
+        {
+            const CartesianVector &fitDir(state.fitResult.GetDirection());
+            const bool mipTrackScale(state.isTrackSeeded && (state.fitResult.GetChi2() < m_mipTrackChi2Cut));
+
+            if (mipTrackScale && !followInitialDirection)
+            {
+                // Evaluate fitDir FIRST so its /5 mip-track discount tightens initialDir's bound by 5x
+                const float curMaxRaw(std::min(m_genericDistanceCut, cutoff * 5.001f) * 1.0001f + 1e-4f);
+                const StatusCode currentStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
+                    fitDir, curMaxRaw, currentDirectionDistance));
+
+                if (STATUS_CODE_SUCCESS == currentStatusCode)
+                {
+                    if (currentDirectionDistance < m_genericDistanceCut)
+                        currentDirectionDistance /= 5.;
+                }
+                else if (STATUS_CODE_UNCHANGED != currentStatusCode)
+                {
+                    return currentStatusCode;
+                }
+
+                const float target(std::min(cutoff, currentDirectionDistance));
+                const StatusCode initialStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
+                    initialDir, target * 1.0001f + 1e-4f, initialDirectionDistance));
+
+                if ((STATUS_CODE_SUCCESS != initialStatusCode) && (STATUS_CODE_UNCHANGED != initialStatusCode))
+                    return initialStatusCode;
+            }
+            else
+            {
+                const float initMaxRaw(followInitialDirection ? (cutoff * 5.001f + 1e-3f) : (cutoff * 1.0001f + 1e-4f));
+                const StatusCode initialStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
+                    initialDir, initMaxRaw, initialDirectionDistance));
+
+                if (STATUS_CODE_SUCCESS == initialStatusCode)
+                {
+                    if (followInitialDirection)
+                        initialDirectionDistance /= 5.;
+                }
+                else if (STATUS_CODE_UNCHANGED != initialStatusCode)
+                {
+                    return initialStatusCode;
+                }
+
+                const float target(std::min(cutoff, initialDirectionDistance));
+                const float curMaxRaw((state.isTrackSeeded ? std::min(m_genericDistanceCut, target * 5.001f) : target) * 1.0001f + 1e-4f);
+                const StatusCode currentStatusCode(this->GetConeApproachDistanceToHit(ctx, *pSpan, layerPositions,
+                    fitDir, curMaxRaw, currentDirectionDistance));
+
+                if (STATUS_CODE_SUCCESS == currentStatusCode)
+                {
+                    if (mipTrackScale && (currentDirectionDistance < m_genericDistanceCut))
+                        currentDirectionDistance /= 5.;
+                }
+                else if (STATUS_CODE_UNCHANGED != currentStatusCode)
+                {
+                    return currentStatusCode;
+                }
             }
         }
     }
@@ -1434,7 +1906,8 @@ StatusCode ConeClusteringAlgorithm::GetDistanceToHitInSameLayer(const HitEvalCon
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalContext &ctx, const LayerSpan &span,
-    const CartesianVector *const layerPositions, const CartesianVector &clusterDirection, const float maxRawDistance, float &distance) const
+    const CartesianVector *const layerPositions, const CartesianVector &clusterDirection,
+    const float maxRawDistance, float &distance) const
 {
     const uint32_t nPositions(span.count);
 
@@ -1445,11 +1918,8 @@ StatusCode ConeClusteringAlgorithm::GetConeApproachDistanceToHit(const HitEvalCo
         const float hz(ctx.hitPosition.GetZ());
         const float boxDistSq(ConeClusteringAlgorithm::PointToSpanBoxDistSq(hx, hy, hz, span));
 
-        if (boxDistSq >= m_coneApproachMaxSeparation2)
-        {
-            if (boxDistSq > m_coneApproachMaxSeparation2)
-                return STATUS_CODE_UNCHANGED;
-        }
+        if (boxDistSq > m_coneApproachMaxSeparation2)
+            return STATUS_CODE_UNCHANGED;
 
         const float dxLo(hx - span.maxX), dxHi(hx - span.minX);
         const float dyLo(hy - span.maxY), dyHi(hy - span.minY);
@@ -1605,21 +2075,43 @@ StatusCode ConeClusteringAlgorithm::GetDistanceToTrackSeed(const ClusterState &s
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-StatusCode ConeClusteringAlgorithm::RemoveEmptyClusters(const ClusterVector &clusterVector, const ClusterStatePool &clusterStates) const
+StatusCode ConeClusteringAlgorithm::MaterializeClusters(const ClusterStatePool &clusterStates) const
 {
-    ClusterList clusterDeletionList;
+    const bool singleHitTypeMode(PandoraContentApi::GetSettings(*this)->SingleHitTypeClusteringMode());
 
-    for (size_t i = 0, iEnd = clusterVector.size(); i < iEnd; ++i)
+    for (size_t i = 0, iEnd = clusterStates.size(); i < iEnd; ++i)
     {
-        if (0u == clusterStates[i].nCaloHits)
+        const ClusterState &st(clusterStates[i]);
+        if (0u == st.nCaloHits)
+            continue;
+
+        if (!singleHitTypeMode)
         {
-            clusterDeletionList.push_back(clusterVector[i]);
+            const Cluster *pCluster = nullptr;
+            PandoraContentApi::Cluster::Parameters parameters;
+            if (st.isTrackSeeded)
+                parameters.m_pTrack = st.pTrackSeed;
+            parameters.m_caloHitList.insert(parameters.m_caloHitList.end(), st.hitCaloHits.begin(), st.hitCaloHits.end());
+            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
         }
-    }
-
-    if (!clusterDeletionList.empty())
-    {
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Delete(*this, &clusterDeletionList));
+        else
+        {
+            const Cluster *pCluster = nullptr;
+            PandoraContentApi::Cluster::Parameters parameters;
+            size_t startHit(0u);
+            if (st.isTrackSeeded)
+            {
+                parameters.m_pTrack = st.pTrackSeed;
+            }
+            else
+            {
+                parameters.m_caloHitList.push_back(st.hitCaloHits[0]);
+                startHit = 1u;
+            }
+            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::Cluster::Create(*this, parameters, pCluster));
+            for (size_t h = startHit, hEnd = st.hitCaloHits.size(); h < hEnd; ++h)
+                PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddToCluster(*this, pCluster, st.hitCaloHits[h]));
+        }
     }
 
     return STATUS_CODE_SUCCESS;

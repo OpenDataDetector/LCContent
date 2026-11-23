@@ -9,11 +9,16 @@
 #include "Pandora/AlgorithmHeaders.h"
 
 #include "LCHelpers/ClusterHelper.h"
+#include "LCHelpers/FastClusterGeom.h"
 #include "LCHelpers/FragmentRemovalHelper.h"
 #include "LCHelpers/ReclusterHelper.h"
 #include "LCHelpers/SortingHelper.h"
 
 #include "LCTrackClusterAssociation/TrackRecoveryHelixAlgorithm.h"
+
+#include <cmath>
+#include <limits>
+#include <vector>
 
 using namespace pandora;
 
@@ -56,35 +61,91 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
-    const float bField(PandoraContentApi::GetPlugins(*this)->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f)));
+    if (pTrackList->empty() || pClusterList->empty())
+        return STATUS_CODE_SUCCESS;
 
-    // Loop over all unassociated tracks in the current track list
+    TrackVector unassocTracks;
+    unassocTracks.reserve(pTrackList->size());
     for (TrackList::const_iterator iterT = pTrackList->begin(), iterTEnd = pTrackList->end(); iterT != iterTEnd; ++iterT)
     {
-        const Track *const pTrack = *iterT;
+        const Track *const pTrack(*iterT);
+        if (!pTrack->HasAssociatedCluster() && pTrack->CanFormPfo() && pTrack->GetDaughterList().empty())
+            unassocTracks.push_back(pTrack);
+    }
 
-        // Use only unassociated tracks that can be used to form a pfo
-        if (pTrack->HasAssociatedCluster() || !pTrack->CanFormPfo())
+    if (unassocTracks.empty())
+        return STATUS_CODE_SUCCESS;
+
+    const Pandora &pandora(this->GetPandora());
+
+    struct CandCluster
+    {
+        const Cluster      *pCluster;
+        unsigned int        innerLayer;
+        float               clusterZ;
+        float               trackCompE;
+        FastClusterGeom     geom;
+    };
+
+    std::vector<CandCluster> candClusters;
+    candClusters.reserve(pClusterList->size());
+
+    for (ClusterList::const_iterator iterC = pClusterList->begin(), iterCEnd = pClusterList->end(); iterC != iterCEnd; ++iterC)
+    {
+        const Cluster *const pCluster(*iterC);
+        if (!pCluster->GetAssociatedTrackList().empty() || (0 == pCluster->GetNCaloHits()) || pCluster->PassPhotonId(pandora))
             continue;
 
-        if (!pTrack->GetDaughterList().empty())
-            continue;
+        CandCluster cc;
+        cc.pCluster = pCluster;
+        cc.innerLayer = pCluster->GetInnerPseudoLayer();
+        cc.clusterZ = pCluster->GetCentroid(cc.innerLayer).GetZ();
+        cc.trackCompE = pCluster->GetTrackComparisonEnergy(pandora);
+        cc.geom.Build(pCluster, false);
+        candClusters.push_back(std::move(cc));
+    }
 
-        // Extract track information
-        const Helix helix(pTrack->GetTrackStateAtCalorimeter().GetPosition(), pTrack->GetTrackStateAtCalorimeter().GetMomentum(), pTrack->GetCharge(), bField);
+    if (candClusters.empty())
+        return STATUS_CODE_SUCCESS;
+
+    const float bField(PandoraContentApi::GetPlugins(*this)->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f)));
+    const float parSafe((m_parallelDistanceCut * 1.0005f) + 1.f);
+    const float trkDistSafe((m_maxTrackClusterDistance * 1.001f) + 1.f);
+    const float hlxDistSafe((m_maxClosestHelixClusterDistance * 1.001f) + 1.f);
+
+    // Loop over all unassociated tracks in the current track list
+    for (size_t ti = 0, tiEnd = unassocTracks.size(); ti < tiEnd; ++ti)
+    {
+        const Track *const pTrack(unassocTracks[ti]);
+        const TrackState &calState(pTrack->GetTrackStateAtCalorimeter());
+        const CartesianVector &trackPos(calState.GetPosition());
+        const CartesianVector trackDir(calState.GetMomentum().GetUnitVector());
+
+        const Helix helix(trackPos, calState.GetMomentum(), pTrack->GetCharge(), bField);
+        const CartesianVector &refPt(helix.GetReferencePoint());
+        const float phi0Ref(std::atan2(refPt.GetY() - helix.GetYCentre(), refPt.GetX() - helix.GetXCentre()));
+        const float xC(helix.GetXCentre());
+        const float yC(helix.GetYCentre());
+        const float rad(helix.GetRadius());
+        const bool zeroMomZ(std::fabs(helix.GetMomentum().GetZ()) < std::numeric_limits<float>::epsilon());
+
         const float trackEnergy(pTrack->GetEnergyAtDca());
-        const float trackCalorimeterZPosition(pTrack->GetTrackStateAtCalorimeter().GetPosition().GetZ());
+        const float trackCalorimeterZPosition(trackPos.GetZ());
 
-        for (ClusterList::const_iterator iterC = pClusterList->begin(), iterCEnd = pClusterList->end(); iterC != iterCEnd; ++iterC)
+        const float tx(trackPos.GetX()), ty(trackPos.GetY()), tz(trackPos.GetZ());
+        const float halfX((parSafe * std::fabs(trackDir.GetX())) + trkDistSafe);
+        const float halfY((parSafe * std::fabs(trackDir.GetY())) + trkDistSafe);
+        const float halfZ((parSafe * std::fabs(trackDir.GetZ())) + trkDistSafe);
+        const float qMinX(tx - halfX), qMaxX(tx + halfX);
+        const float qMinY(ty - halfY), qMaxY(ty + halfY);
+        const float qMinZ(tz - halfZ), qMaxZ(tz + halfZ);
+
+        for (size_t ci = 0, ciEnd = candClusters.size(); ci < ciEnd; ++ci)
         {
-            const Cluster *const pCluster = *iterC;
-
-            if (!pCluster->GetAssociatedTrackList().empty() || (0 == pCluster->GetNCaloHits()) || pCluster->PassPhotonId(this->GetPandora()))
-                continue;
-
-            // Cut on z-coordinate separation between track calorimeter projection and the cluster
-            const unsigned int innerLayer(pCluster->GetInnerPseudoLayer());
-            const float clusterZPosition(pCluster->GetCentroid(innerLayer).GetZ());
+            const CandCluster &cc(candClusters[ci]);
+            const Cluster *const pCluster(cc.pCluster);
+            const unsigned int innerLayer(cc.innerLayer);
+            const float clusterZPosition(cc.clusterZ);
 
             if ((std::fabs(trackCalorimeterZPosition) > (std::fabs(clusterZPosition) + m_maxTrackClusterDeltaZ)) ||
                 (trackCalorimeterZPosition * clusterZPosition < 0.f))
@@ -93,43 +154,78 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
             }
 
             // Check consistency of track momentum and cluster energy
-            const float chi(ReclusterHelper::GetTrackClusterCompatibility(this->GetPandora(), pCluster->GetTrackComparisonEnergy(this->GetPandora()), trackEnergy));
-
+            const float chi(ReclusterHelper::GetTrackClusterCompatibility(pandora, cc.trackCompE, trackEnergy));
             if (std::fabs(chi) > m_maxAbsoluteTrackClusterChi)
                 continue;
 
-            // Cut on number of layers crossed by track helix in its motion between calorimeter projection and the cluster
-            const unsigned int nLayersCrossed(FragmentRemovalHelper::GetNLayersCrossed(this->GetPandora(), helix, trackCalorimeterZPosition, clusterZPosition));
+            if (zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 50.f) >= 0.001f))
+                throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
-            if (nLayersCrossed > m_maxLayersCrossed)
+            const FastClusterGeom &dGeom(cc.geom);
+            const bool canPassTrackDist = (innerLayer <= m_maxSearchLayer) &&
+                (dGeom.m_maxX >= qMinX) && (dGeom.m_minX <= qMaxX) &&
+                (dGeom.m_maxY >= qMinY) && (dGeom.m_minY <= qMaxY) &&
+                (dGeom.m_maxZ >= qMinZ) && (dGeom.m_minZ <= qMaxZ);
+
+            bool canOverlapHelixAnnulus(true);
+            {
+                const float dxMin = (xC < dGeom.m_minX) ? (dGeom.m_minX - xC) : ((xC > dGeom.m_maxX) ? (xC - dGeom.m_maxX) : 0.f);
+                const float dyMin = (yC < dGeom.m_minY) ? (dGeom.m_minY - yC) : ((yC > dGeom.m_maxY) ? (yC - dGeom.m_maxY) : 0.f);
+                const float outerR(rad + hlxDistSafe);
+                if (((dxMin * dxMin) + (dyMin * dyMin)) > (outerR * outerR))
+                {
+                    canOverlapHelixAnnulus = false;
+                }
+                else if (rad > hlxDistSafe)
+                {
+                    const float dxMax = std::max(std::fabs(xC - dGeom.m_minX), std::fabs(xC - dGeom.m_maxX));
+                    const float dyMax = std::max(std::fabs(yC - dGeom.m_minY), std::fabs(yC - dGeom.m_maxY));
+                    const float innerR(rad - hlxDistSafe);
+                    if (((dxMax * dxMax) + (dyMax * dyMax)) < (innerR * innerR))
+                        canOverlapHelixAnnulus = false;
+                }
+            }
+
+            if (!canPassTrackDist && !canOverlapHelixAnnulus)
                 continue;
 
             // Get distance of closest approach between track projected direction and cluster
             float trackClusterDistance(std::numeric_limits<float>::max());
-
-            if (STATUS_CODE_SUCCESS != ClusterHelper::GetTrackClusterDistance(pTrack, pCluster, m_maxSearchLayer, m_parallelDistanceCut,
-                m_minTrackClusterCosAngle, trackClusterDistance))
+            if (canPassTrackDist)
             {
-                trackClusterDistance = std::numeric_limits<float>::max();
+                if (STATUS_CODE_SUCCESS != ClusterHelper::GetTrackClusterDistance(pTrack, pCluster, m_maxSearchLayer, m_parallelDistanceCut,
+                    m_minTrackClusterCosAngle, trackClusterDistance))
+                {
+                    trackClusterDistance = std::numeric_limits<float>::max();
+                }
             }
 
             // Get distance of closest approach between track helix projection and cluster
             float closestDistanceToHit(std::numeric_limits<float>::max());
             float meanDistanceToHits(std::numeric_limits<float>::max());
 
-            if (STATUS_CODE_SUCCESS != FragmentRemovalHelper::GetClusterHelixDistance(pCluster, helix, innerLayer,
-                innerLayer + m_helixComparisonNLayers, m_helixComparisonMaxOccupiedLayers, closestDistanceToHit, meanDistanceToHits))
+            const bool needHelix = (trackClusterDistance > m_maxTrackClusterDistance) ? canOverlapHelixAnnulus : true;
+            if (needHelix)
             {
-                closestDistanceToHit = std::numeric_limits<float>::max();
-                meanDistanceToHits = std::numeric_limits<float>::max();
+                if (STATUS_CODE_SUCCESS != FastClusterGeom::ComputeClusterHelixDistanceFast(dGeom, helix, phi0Ref, innerLayer,
+                    innerLayer + m_helixComparisonNLayers, m_helixComparisonMaxOccupiedLayers, closestDistanceToHit, meanDistanceToHits))
+                {
+                    closestDistanceToHit = std::numeric_limits<float>::max();
+                    meanDistanceToHits = std::numeric_limits<float>::max();
+                }
             }
 
-            // Cut on closest distance of approach between track and cluster
-            if ( (trackClusterDistance > m_maxTrackClusterDistance) &&
-                ((closestDistanceToHit > m_maxClosestHelixClusterDistance) || (meanDistanceToHits > m_maxMeanHelixClusterDistance)) )
+            // Cut on closest distance of approach between track and cluster BEFORE expensive GetNLayersCrossed!
+            if ((trackClusterDistance > m_maxTrackClusterDistance) &&
+                ((closestDistanceToHit > m_maxClosestHelixClusterDistance) || (meanDistanceToHits > m_maxMeanHelixClusterDistance)))
             {
                 continue;
             }
+
+            // Cut on number of layers crossed by track helix in its motion between calorimeter projection and the cluster
+            const unsigned int nLayersCrossed(FragmentRemovalHelper::GetNLayersCrossed(pandora, helix, trackCalorimeterZPosition, clusterZPosition));
+            if (nLayersCrossed > m_maxLayersCrossed)
+                continue;
 
             AssociationInfo associationInfo(pCluster, std::min(closestDistanceToHit, trackClusterDistance));
 

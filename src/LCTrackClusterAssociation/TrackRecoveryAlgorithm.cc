@@ -37,88 +37,195 @@ StatusCode TrackRecoveryAlgorithm::Run()
     const TrackList *pTrackList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pTrackList));
 
-    TrackVector trackVector(pTrackList->begin(), pTrackList->end());
-    std::sort(trackVector.begin(), trackVector.end(), PointerLessThan<Track>());
-
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
+
+    if (pTrackList->empty() || pClusterList->empty())
+        return STATUS_CODE_SUCCESS;
+
+    TrackVector trackVector;
+    trackVector.reserve(pTrackList->size());
+    for (TrackList::const_iterator iterT = pTrackList->begin(), iterTEnd = pTrackList->end(); iterT != iterTEnd; ++iterT)
+    {
+        const Track *const pTrack(*iterT);
+        if (pTrack->HasAssociatedCluster() || !pTrack->CanFormPfo() || !pTrack->GetDaughterList().empty())
+            continue;
+
+        const float zStart(std::fabs(pTrack->GetTrackStateAtStart().GetPosition().GetZ()));
+        if ((zStart > m_maxTrackZStart) && pTrack->GetParentList().empty())
+            continue;
+
+        trackVector.push_back(pTrack);
+    }
+
+    if (trackVector.empty())
+        return STATUS_CODE_SUCCESS;
+
+    std::sort(trackVector.begin(), trackVector.end(), PointerLessThan<Track>());
+
+    struct CandCluster
+    {
+        const Cluster  *pCluster;
+        float           minX;
+        float           minY;
+        float           minZ;
+        float           maxX;
+        float           maxY;
+        float           maxZ;
+        float           hadEnergy;
+        float           trackCompE;
+        int8_t          isLeaving;
+        uint8_t         hasMeta;
+        uint8_t         alive;
+    };
+
+    std::vector<CandCluster> candClusters;
+    candClusters.reserve(pClusterList->size());
+
+    for (ClusterList::const_iterator iterC = pClusterList->begin(), iterCEnd = pClusterList->end(); iterC != iterCEnd; ++iterC)
+    {
+        const Cluster *const pCluster(*iterC);
+        if (!pCluster->GetAssociatedTrackList().empty() || (0 == pCluster->GetNCaloHits()) || (pCluster->GetInnerPseudoLayer() > m_maxSearchLayer))
+            continue;
+
+        float cMinX(std::numeric_limits<float>::max());
+        float cMinY(std::numeric_limits<float>::max());
+        float cMinZ(std::numeric_limits<float>::max());
+        float cMaxX(-std::numeric_limits<float>::max());
+        float cMaxY(-std::numeric_limits<float>::max());
+        float cMaxZ(-std::numeric_limits<float>::max());
+        bool hasHits(false);
+
+        const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
+        for (OrderedCaloHitList::const_iterator lIter = ohl.begin(), lIterEnd = ohl.end(); lIter != lIterEnd; ++lIter)
+        {
+            if (lIter->first > m_maxSearchLayer)
+                break;
+
+            for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
+            {
+                const CartesianVector &pos((*hIter)->GetPositionVector());
+                const float hx(pos.GetX()), hy(pos.GetY()), hz(pos.GetZ());
+                if (hx < cMinX) cMinX = hx;
+                if (hy < cMinY) cMinY = hy;
+                if (hz < cMinZ) cMinZ = hz;
+                if (hx > cMaxX) cMaxX = hx;
+                if (hy > cMaxY) cMaxY = hy;
+                if (hz > cMaxZ) cMaxZ = hz;
+                hasHits = true;
+            }
+        }
+
+        if (!hasHits)
+            continue;
+
+        CandCluster cc;
+        cc.pCluster = pCluster;
+        cc.minX = cMinX;
+        cc.minY = cMinY;
+        cc.minZ = cMinZ;
+        cc.maxX = cMaxX;
+        cc.maxY = cMaxY;
+        cc.maxZ = cMaxZ;
+        cc.hadEnergy = pCluster->GetHadronicEnergy();
+        cc.trackCompE = 0.f;
+        cc.isLeaving = -1;
+        cc.hasMeta = 0u;
+        cc.alive = 1u;
+        candClusters.push_back(cc);
+    }
+
+    if (candClusters.empty())
+        return STATUS_CODE_SUCCESS;
+
+    const Pandora &pandora(this->GetPandora());
+    const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
+    const float maxEndCapDist(std::max(m_endCapMaxTrackClusterDistance1, m_endCapMaxTrackClusterDistance2));
+    const float endCapBoxPad(std::sqrt(m_parallelDistanceCut * m_parallelDistanceCut + maxEndCapDist * maxEndCapDist) * 1.001f + 2.f);
+    const float barrelBoxPad(std::sqrt(m_parallelDistanceCut * m_parallelDistanceCut + m_barrelMaxTrackClusterDistance * m_barrelMaxTrackClusterDistance) * 1.001f + 2.f);
 
     // Loop over all unassociated tracks in the current track list
     for (TrackVector::const_iterator iterT = trackVector.begin(), iterTEnd = trackVector.end(); iterT != iterTEnd; ++iterT)
     {
         const Track *const pTrack = *iterT;
-
-        // Use only unassociated tracks that can be used to form a pfo
-        if (pTrack->HasAssociatedCluster() || !pTrack->CanFormPfo())
-            continue;
-
-        // To avoid tracks split along main track z-axis, examine number of parent/daughter tracks and start z coordinate
-        const float zStart(std::fabs(pTrack->GetTrackStateAtStart().GetPosition().GetZ()));
-
-        if (!pTrack->GetDaughterList().empty())
-            continue;
-
-        if ((zStart > m_maxTrackZStart) && pTrack->GetParentList().empty())
+        if (pTrack->HasAssociatedCluster())
             continue;
 
         // Extract track energy resolution information
         const float trackEnergy(pTrack->GetEnergyAtDca());
-        const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
 
         if ((trackEnergy < std::numeric_limits<float>::epsilon()) || (hadronicEnergyResolution < std::numeric_limits<float>::epsilon()))
             return STATUS_CODE_FAILURE;
 
         const float sigmaE(hadronicEnergyResolution * trackEnergy / std::sqrt(trackEnergy));
+        const CartesianVector &trackPos(pTrack->GetTrackStateAtCalorimeter().GetPosition());
+        const float boxPad(pTrack->IsProjectedToEndCap() ? endCapBoxPad : barrelBoxPad);
+        const float qMinX(trackPos.GetX() - boxPad), qMaxX(trackPos.GetX() + boxPad);
+        const float qMinY(trackPos.GetY() - boxPad), qMaxY(trackPos.GetY() + boxPad);
+        const float qMinZ(trackPos.GetZ() - boxPad), qMaxZ(trackPos.GetZ() + boxPad);
 
         // Identify best cluster to be associated with this track, based on energy consistency and proximity
-        const Cluster *pBestCluster(NULL);
+        int bestIdx(-1);
         float minEnergyDifference(std::numeric_limits<float>::max());
         float smallestTrackClusterDistance(std::numeric_limits<float>::max());
 
-        for (ClusterList::const_iterator iterC = pClusterList->begin(), iterCEnd = pClusterList->end(); iterC != iterCEnd; ++iterC)
+        for (size_t ci = 0, ciEnd = candClusters.size(); ci < ciEnd; ++ci)
         {
-            const Cluster *const pCluster = *iterC;
-
-            if (!pCluster->GetAssociatedTrackList().empty() || (0 == pCluster->GetNCaloHits()))
+            CandCluster &cc(candClusters[ci]);
+            if ((0u == cc.alive) ||
+                (cc.maxX < qMinX) || (cc.minX > qMaxX) ||
+                (cc.maxY < qMinY) || (cc.minY > qMaxY) ||
+                (cc.maxZ < qMinZ) || (cc.minZ > qMaxZ))
+            {
                 continue;
+            }
 
-            const bool isLeavingCluster(ClusterHelper::IsClusterLeavingDetector(pCluster));
+            if (0u == cc.hasMeta)
+            {
+                cc.isLeaving = ClusterHelper::IsClusterLeavingDetector(cc.pCluster) ? 1 : 0;
+                cc.trackCompE = cc.pCluster->GetTrackComparisonEnergy(pandora);
+                cc.hasMeta = 1u;
+            }
 
-            const float deltaE(pCluster->GetTrackComparisonEnergy(this->GetPandora()) - trackEnergy);
+            const float deltaE(cc.trackCompE - trackEnergy);
             const float chi(deltaE / sigmaE);
 
-            if ((std::fabs(chi) < m_maxAbsoluteTrackClusterChi) || (isLeavingCluster && (chi < 0.f)))
+            if ((std::fabs(chi) < m_maxAbsoluteTrackClusterChi) || ((0 != cc.isLeaving) && (chi < 0.f)))
             {
                 float trackClusterDistance(std::numeric_limits<float>::max());
 
-                if (STATUS_CODE_SUCCESS != ClusterHelper::GetTrackClusterDistance(pTrack, pCluster, m_maxSearchLayer, m_parallelDistanceCut,
+                if (STATUS_CODE_SUCCESS != ClusterHelper::GetTrackClusterDistance(pTrack, cc.pCluster, m_maxSearchLayer, m_parallelDistanceCut,
                     m_minTrackClusterCosAngle, trackClusterDistance))
                 {
                     continue;
                 }
 
-                const float energyDifference(std::fabs(pCluster->GetHadronicEnergy() - pTrack->GetEnergyAtDca()));
+                const float energyDifference(std::fabs(cc.hadEnergy - trackEnergy));
 
                 if ((trackClusterDistance < smallestTrackClusterDistance) ||
                     ((trackClusterDistance == smallestTrackClusterDistance) && (energyDifference < minEnergyDifference)))
                 {
                     smallestTrackClusterDistance = trackClusterDistance;
-                    pBestCluster = pCluster;
+                    bestIdx = static_cast<int>(ci);
                     minEnergyDifference = energyDifference;
                 }
             }
         }
 
-        if (NULL == pBestCluster)
+        if (bestIdx < 0)
             continue;
+
+        CandCluster &bestCC(candClusters[bestIdx]);
+        const Cluster *const pBestCluster(bestCC.pCluster);
 
         // Should track be associated with "best" cluster? Depends on whether track reaches EndCap or Barrel:
         if (pTrack->IsProjectedToEndCap())
         {
-            if ( (smallestTrackClusterDistance < m_endCapMaxTrackClusterDistance1) ||
-                ((smallestTrackClusterDistance < m_endCapMaxTrackClusterDistance2) && (pBestCluster->GetTrackComparisonEnergy(this->GetPandora()) < trackEnergy)) )
+            if ((smallestTrackClusterDistance < m_endCapMaxTrackClusterDistance1) ||
+                ((smallestTrackClusterDistance < m_endCapMaxTrackClusterDistance2) && (bestCC.trackCompE < trackEnergy)))
             {
                 PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddTrackClusterAssociation(*this, pTrack, pBestCluster));
+                bestCC.alive = 0u;
             }
         }
         else
@@ -126,6 +233,7 @@ StatusCode TrackRecoveryAlgorithm::Run()
             if (smallestTrackClusterDistance < m_barrelMaxTrackClusterDistance)
             {
                 PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::AddTrackClusterAssociation(*this, pTrack, pBestCluster));
+                bestCC.alive = 0u;
             }
         }
     }

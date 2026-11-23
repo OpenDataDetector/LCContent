@@ -12,6 +12,7 @@
 #include "LCHelpers/SortingHelper.h"
 
 #include "LCParticleId/PhotonReconstructionAlgorithm.h"
+#include "LCPlugins/LCShowerProfilePlugin.h"
 
 #include <algorithm>
 #include <cmath>
@@ -672,6 +673,149 @@ StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrack(const pandora::C
 
     const CartesianVector &cluInitialDir(pCluster->GetInitialDirection());
     const float cluHadEnergy(pCluster->GetHadronicEnergy());
+    float minEnergyDifference(std::numeric_limits<float>::max());
+
+    auto evalCandidateTrack = [&](const size_t ti)
+    {
+        const PrecomputedTrack &tk(m_precomputedTracks[ti]);
+        const CartesianVector centerDiff(cluCentre - tk.trackPosition);
+
+        if (std::fabs(tk.trackDirection.GetDotProduct(centerDiff)) > maxParallelCentre)
+            return;
+
+        if (minDistance < (std::numeric_limits<float>::max() * 0.1f))
+        {
+            const float maxCylDist(minDistance + cluRadius * 1.0001f + 1e-2f);
+            if (tk.trackDirection.GetCrossProduct(centerDiff).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
+                return;
+        }
+
+        if (tk.trackDirection.GetCosOpeningAngle(cluInitialDir) < m_minTrackClusterCosAngle)
+            return;
+
+        bool distanceFound(false);
+        float minDistanceSquared(std::numeric_limits<float>::max());
+
+        for (size_t hi = 0, hiEnd = m_searchHitPositions.size(); hi < hiEnd; ++hi)
+        {
+            const CartesianVector positionDifference(m_searchHitPositions[hi] - tk.trackPosition);
+
+            if (std::fabs(tk.trackDirection.GetDotProduct(positionDifference)) > m_parallelDistanceCut)
+                continue;
+
+            const float perpendicularDistanceSquared(tk.trackDirection.GetCrossProduct(positionDifference).GetMagnitudeSquared());
+            if (perpendicularDistanceSquared < minDistanceSquared)
+            {
+                minDistanceSquared = perpendicularDistanceSquared;
+                distanceFound = true;
+            }
+        }
+
+        if (!distanceFound)
+            return;
+
+        const float trackClusterDistance(std::sqrt(minDistanceSquared));
+        const float energyDifference(std::fabs(cluHadEnergy - tk.energyAtDca));
+
+        if ((trackClusterDistance < minDistance) || ((trackClusterDistance == minDistance) && (energyDifference < minEnergyDifference)))
+        {
+            minDistance = trackClusterDistance;
+            minEnergyDifference = energyDifference;
+            pMinTrack = tk.pTrack;
+        }
+    };
+
+    if (m_tracksKdTree.empty())
+    {
+        for (size_t ti = 0, tiEnd = m_precomputedTracks.size(); ti < tiEnd; ++ti)
+            evalCandidateTrack(ti);
+    }
+    else
+    {
+        const float queryRadius(cluRadius * 1.0001f +
+            std::sqrt(m_parallelDistanceCut * m_parallelDistanceCut + maxRelevantDistance * maxRelevantDistance) * 1.001f + 1e-2f);
+        float queryRadiusSq(queryRadius * queryRadius);
+        const KDTreeCube searchBox(build_3d_kd_search_region(cluCentre, queryRadius, queryRadius, queryRadius));
+        const float queryPt[3] = { cluCentre.GetX(), cluCentre.GetY(), cluCentre.GetZ() };
+
+        m_candTrackIndices.clear();
+        m_tracksKdTree.searchRadiusBox(searchBox, queryPt, queryRadiusSq, [&](const TrackIndexKDNode3D &node)
+        {
+            const float dx(node.dims[0] - queryPt[0]);
+            const float dy(node.dims[1] - queryPt[1]);
+            const float dz(node.dims[2] - queryPt[2]);
+            if ((dx * dx + dy * dy + dz * dz) <= queryRadiusSq)
+                m_candTrackIndices.push_back(node.data);
+        });
+
+        if (m_candTrackIndices.size() > 1u)
+            std::sort(m_candTrackIndices.begin(), m_candTrackIndices.end());
+
+        for (size_t ci = 0, ciEnd = m_candTrackIndices.size(); ci < ciEnd; ++ci)
+            evalCandidateTrack(static_cast<size_t>(m_candTrackIndices[ci]));
+    }
+
+    return STATUS_CODE_SUCCESS;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+StatusCode PhotonReconstructionAlgorithm::GetMinDistanceToTrackFromHits(const pandora::CaloHitList &caloHitList,
+    const float maxRelevantDistance, float &minDistance, const pandora::Track *&pMinTrack) const
+{
+    minDistance = std::numeric_limits<float>::max();
+    pMinTrack = NULL;
+
+    if (m_precomputedTracks.empty() || caloHitList.empty())
+        return STATUS_CODE_SUCCESS;
+
+    unsigned int minPseudoLayer(std::numeric_limits<unsigned int>::max());
+    double hadEnergySum(0.);
+    m_searchHitPositions.clear();
+    m_searchHitPositions.reserve(caloHitList.size());
+
+    float sumX(0.f), sumY(0.f), sumZ(0.f);
+    for (CaloHitList::const_iterator hitIter = caloHitList.begin(), hitIterEnd = caloHitList.end(); hitIter != hitIterEnd; ++hitIter)
+    {
+        const CaloHit *const pHit(*hitIter);
+        const unsigned int pl(pHit->GetPseudoLayer());
+        if (pl < minPseudoLayer)
+            minPseudoLayer = pl;
+        hadEnergySum += pHit->GetHadronicEnergy();
+        if (pl <= m_maxSearchLayer)
+        {
+            const CartesianVector &pos(pHit->GetPositionVector());
+            m_searchHitPositions.push_back(pos);
+            sumX += pos.GetX();
+            sumY += pos.GetY();
+            sumZ += pos.GetZ();
+        }
+    }
+
+    if ((minPseudoLayer > m_maxSearchLayer) || m_searchHitPositions.empty())
+        return STATUS_CODE_SUCCESS;
+
+    CartesianVector innerDirSum(0.f, 0.f, 0.f);
+    for (CaloHitList::const_iterator hitIter = caloHitList.begin(), hitIterEnd = caloHitList.end(); hitIter != hitIterEnd; ++hitIter)
+    {
+        if ((*hitIter)->GetPseudoLayer() == minPseudoLayer)
+            innerDirSum += (*hitIter)->GetExpectedDirection();
+    }
+
+    const float invN(1.f / static_cast<float>(m_searchHitPositions.size()));
+    const CartesianVector cluCentre(sumX * invN, sumY * invN, sumZ * invN);
+    float maxRadiusSq(0.f);
+    for (size_t hi = 0, hiEnd = m_searchHitPositions.size(); hi < hiEnd; ++hi)
+    {
+        const float d2(cluCentre.GetDistanceSquared(m_searchHitPositions[hi]));
+        if (d2 > maxRadiusSq)
+            maxRadiusSq = d2;
+    }
+    const float cluRadius(std::sqrt(maxRadiusSq));
+    const float maxParallelCentre(m_parallelDistanceCut + cluRadius * 1.0001f + 1e-2f);
+
+    const CartesianVector cluInitialDir(innerDirSum.GetUnitVector());
+    const float cluHadEnergy(static_cast<float>(hadEnergySum));
     float minEnergyDifference(std::numeric_limits<float>::max());
 
     auto evalCandidateTrack = [&](const size_t ti)

@@ -111,6 +111,9 @@ StatusCode ResolveTrackAssociationsAlg::Run()
         float bestReclusterChi(chi);
         float bestReclusterChi2(chi * chi);
         float bestGuessChi(std::numeric_limits<float>::max());
+        const bool canDeduplicate(m_minChi2Improvement >= 0.f);
+        if (canDeduplicate)
+            m_partitionCache.Reset();
 
         for (StringVector::const_iterator clusteringIter = m_clusteringAlgorithms.begin(), clusteringIterEnd = m_clusteringAlgorithms.end();
             clusteringIter != clusteringIterEnd; ++clusteringIter)
@@ -123,6 +126,21 @@ StatusCode ResolveTrackAssociationsAlg::Run()
 
             if (pReclusterList->empty())
                 continue;
+
+            std::size_t trialCacheIdx(0u);
+            if (canDeduplicate)
+            {
+                const ReclusterPartitionCache::TrialOutcome *const pCached(m_partitionCache.FindOrInsert(pReclusterList, trialCacheIdx));
+                if (nullptr != pCached)
+                {
+                    if (pCached->m_hasChi2ForHalt && m_usingOrderedAlgorithms &&
+                        (bestReclusterChi2 < m_bestChi2ForReclusterHalt) && (pCached->m_reclusterChi2 > m_currentChi2ForReclusterHalt))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_associationAlgorithmName));
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_trackClusterAssociationAlgName));
@@ -138,6 +156,8 @@ StatusCode ResolveTrackAssociationsAlg::Run()
 
             // Are recluster candidates good enough to justify replacing original clusters?
             const float reclusterChi2(reclusterResult.GetChi2PerDof());
+            if (canDeduplicate)
+                m_partitionCache.RecordHaltChi2(trialCacheIdx, reclusterChi2);
             const float minChi2(m_chiToAttemptReclustering * m_chiToAttemptReclustering);
 
             if ((bestReclusterChi2 - reclusterChi2 > m_minChi2Improvement) && (reclusterChi2 < minChi2))

@@ -51,18 +51,23 @@ StatusCode ShowerMipMerging4Algorithm::Run()
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
     const size_t nClusters(clusterVector.size());
-    std::vector<std::pair<CartesianVector, float> > spheres;
-    spheres.reserve(nClusters);
+    std::vector<std::pair<CartesianVector, float> > spheres(nClusters, std::make_pair(CartesianVector(0.f, 0.f, 0.f), 0.f));
+    std::vector<uint8_t> sphereValid(nClusters, 0u);
+    struct ParentProjCache
+    {
+        CartesianVector innerCentroid;
+        CartesianVector projDir;
+    };
+    std::vector<ParentProjCache> parentProjs(nClusters, ParentProjCache{CartesianVector(0.f, 0.f, 0.f), CartesianVector(0.f, 0.f, 0.f)});
+    std::vector<uint8_t> parentProjValid(nClusters, 0u);
     std::vector<unsigned int> innerLayers(nClusters, 0u);
     std::vector<unsigned int> outerLayers(nClusters, 0u);
     std::vector<unsigned int> nHitsVec(nClusters, 0u);
+    std::vector<uint8_t> alive(nClusters, 1u);
 
     for (size_t k = 0; k < nClusters; ++k)
     {
         const Cluster *const pClu(clusterVector[k]);
-        float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
-        spheres.push_back(std::make_pair(centre, radius));
         nHitsVec[k] = pClu->GetNCaloHits();
         if (nHitsVec[k] > 0u)
         {
@@ -73,10 +78,10 @@ StatusCode ShowerMipMerging4Algorithm::Run()
 
     for (size_t i = 0; i < nClusters; ++i)
     {
-        const Cluster *const pDaughterCluster(clusterVector[i]);
-
-        if ((NULL == pDaughterCluster) || (nHitsVec[i] < m_minCaloHitsPerDaughterCluster))
+        if ((0u == alive[i]) || (nHitsVec[i] < m_minCaloHitsPerDaughterCluster))
             continue;
+
+        const Cluster *const pDaughterCluster(clusterVector[i]);
 
         if (!ClusterHelper::CanMergeCluster(this->GetPandora(), pDaughterCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
             continue;
@@ -86,13 +91,10 @@ StatusCode ShowerMipMerging4Algorithm::Run()
         float minProjectionDistance(m_maxProjectionDistance);
 
         const unsigned int daughterInnerLayer(innerLayers[i]);
-        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
 
         for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster(clusterVector[j]);
-
-            if ((NULL == pParentCluster) || (i == j) || (nHitsVec[j] < m_minCaloHitsPerParentCluster))
+            if ((0u == alive[j]) || (i == j) || (nHitsVec[j] < m_minCaloHitsPerParentCluster))
                 continue;
 
             const unsigned int parentOuterLayer(outerLayers[j]);
@@ -101,11 +103,27 @@ StatusCode ShowerMipMerging4Algorithm::Run()
             if (daughterInnerLayer < minDaughterInnerLayer)
                 continue;
 
+            if (!sphereValid[i])
+            {
+                float radius(0.f);
+                const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pDaughterCluster, radius));
+                spheres[i] = std::make_pair(centre, radius);
+                sphereValid[i] = 1u;
+            }
+            const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
+
+            const Cluster *const pParentCluster(clusterVector[j]);
+            if (0u == parentProjValid[j])
+            {
+                parentProjs[j].innerCentroid = pParentCluster->GetCentroid(innerLayers[j]);
+                parentProjs[j].projDir = pParentCluster->GetInitialDirection();
+                parentProjValid[j] = 1u;
+            }
+
             // Cylinder prune around parent initial projection line
-            const CartesianVector parentInnerCentroid(pParentCluster->GetCentroid(innerLayers[j]));
-            const CartesianVector &projDir(pParentCluster->GetInitialDirection());
+            const ParentProjCache &pProj(parentProjs[j]);
             const float maxCylDist(minProjectionDistance + daughterSphere.second * 1.0001f + 1e-2f);
-            if ((daughterSphere.first - parentInnerCentroid).GetCrossProduct(projDir).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
+            if ((daughterSphere.first - pProj.innerCentroid).GetCrossProduct(pProj.projDir).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
                 continue;
 
             const float projectionDistance(this->GetDistanceFromInitialProjection(pParentCluster, pDaughterCluster));
@@ -136,10 +154,9 @@ StatusCode ShowerMipMerging4Algorithm::Run()
         {
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             clusterVector[i] = NULL;
-
-            float updatedRadius(0.f);
-            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            alive[i] = 0u;
+            sphereValid[bestParentIdx] = 0u;
+            parentProjValid[bestParentIdx] = 0u;
             nHitsVec[bestParentIdx] = pBestParentCluster->GetNCaloHits();
             innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
             outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();

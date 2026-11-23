@@ -50,6 +50,19 @@ StatusCode MipPhotonSeparationAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    bool hasSingleTrackCluster(false);
+    for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
+    {
+        if (1u == (*iter)->GetAssociatedTrackList().size())
+        {
+            hasSingleTrackCluster = true;
+            break;
+        }
+    }
+
+    if (!hasSingleTrackCluster)
+        return STATUS_CODE_SUCCESS;
+
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 

@@ -52,8 +52,8 @@ StatusCode ShowerMipMerging3Algorithm::Run()
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
     const size_t nClusters(clusterVector.size());
-    std::vector<std::pair<CartesianVector, float> > spheres;
-    spheres.reserve(nClusters);
+    std::vector<std::pair<CartesianVector, float> > spheres(nClusters, std::make_pair(CartesianVector(0.f, 0.f, 0.f), 0.f));
+    std::vector<uint8_t> sphereValid(nClusters, 0u);
     std::vector<unsigned int> innerLayers(nClusters, 0u);
     std::vector<unsigned int> outerLayers(nClusters, 0u);
     std::vector<unsigned int> nHitsVec(nClusters, 0u);
@@ -61,9 +61,6 @@ StatusCode ShowerMipMerging3Algorithm::Run()
     for (size_t k = 0; k < nClusters; ++k)
     {
         const Cluster *const pClu(clusterVector[k]);
-        float radius(0.f);
-        const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(pClu, radius));
-        spheres.push_back(std::make_pair(centre, radius));
         nHitsVec[k] = pClu->GetNCaloHits();
         if (nHitsVec[k] > 0u)
         {
@@ -71,6 +68,18 @@ StatusCode ShowerMipMerging3Algorithm::Run()
             outerLayers[k] = pClu->GetOuterPseudoLayer();
         }
     }
+
+    auto ensureSphere = [&](const size_t idx) -> const std::pair<CartesianVector, float> &
+    {
+        if (!sphereValid[idx])
+        {
+            float radius(0.f);
+            const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(clusterVector[idx], radius));
+            spheres[idx] = std::make_pair(centre, radius);
+            sphereValid[idx] = 1u;
+        }
+        return spheres[idx];
+    };
 
     for (size_t i = 0; i < nClusters; ++i)
     {
@@ -94,7 +103,6 @@ StatusCode ShowerMipMerging3Algorithm::Run()
 
         const CartesianVector &fitIntercept(daughterClusterFitResult.GetIntercept());
         const CartesianVector &fitDirection(daughterClusterFitResult.GetDirection());
-        const std::pair<CartesianVector, float> &daughterSphere(spheres[i]);
         const unsigned int daughterInnerLayer(innerLayers[i]);
 
         int bestParentIdx(-1);
@@ -112,12 +120,14 @@ StatusCode ShowerMipMerging3Algorithm::Run()
             if (daughterInnerLayer < parentOuterLayer)
                 continue;
 
-            const std::pair<CartesianVector, float> &parentSphere(spheres[j]);
+            const std::pair<CartesianVector, float> &parentSphere(ensureSphere(j));
 
             // Cylinder prune around daughter fit line (30 mm)
             const float maxCylDist(minFitDistanceToClosestHit + parentSphere.second * 1.0001f + 1e-2f);
             if ((parentSphere.first - fitIntercept).GetCrossProduct(fitDirection).GetMagnitudeSquared() > (maxCylDist * maxCylDist))
                 continue;
+
+            const std::pair<CartesianVector, float> &daughterSphere(ensureSphere(i));
 
             // Squared bounding-sphere prune for cluster approach (250 mm)
             const float maxAppDist(m_maxClusterApproach + daughterSphere.second + parentSphere.second + 1e-2f);
@@ -147,10 +157,7 @@ StatusCode ShowerMipMerging3Algorithm::Run()
             const Cluster *const pBestParentCluster(clusterVector[bestParentIdx]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
             clusterVector[i] = NULL;
-
-            float updatedRadius(0.f);
-            const CartesianVector updatedCentre(ClusterHelper::GetClusterBoundingSphere(pBestParentCluster, updatedRadius));
-            spheres[bestParentIdx] = std::make_pair(updatedCentre, updatedRadius);
+            sphereValid[bestParentIdx] = 0u;
             nHitsVec[bestParentIdx] = pBestParentCluster->GetNCaloHits();
             innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
             outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();

@@ -147,6 +147,17 @@ StatusCode LoopingTracksAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    if (pClusterList->size() < 2u)
+    {
+        if (1u == pClusterList->size())
+        {
+            const Cluster *const pOnly(pClusterList->front());
+            if (pOnly->GetNCaloHits() > 0u)
+                (void) pOnly->PassPhotonId(this->GetPandora());
+        }
+        return STATUS_CODE_SUCCESS;
+    }
+
     ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
     std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
@@ -178,6 +189,15 @@ StatusCode LoopingTracksAlgorithm::Run()
     }
 
     const std::size_t nRel(relations.size());
+    struct LoopingFilter
+    {
+        unsigned int    outerLayer;
+        uint8_t         isDefunct;
+    };
+    std::vector<LoopingFilter> filters(nRel);
+    for (std::size_t k = 0; k < nRel; ++k)
+        filters[k] = LoopingFilter{relations[k].m_outerLayer, 0u};
+
     const float maxCentSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
     const float maxCentSlackSq(maxCentSlack * maxCentSlack);
     const float eps(std::numeric_limits<float>::epsilon());
@@ -185,13 +205,14 @@ StatusCode LoopingTracksAlgorithm::Run()
     // Loop over cluster combinations, comparing fit results to determine whether clusters should be merged
     for (int i = 0, iEnd = static_cast<int>(nRel); i < iEnd; ++i)
     {
-        if (relations[static_cast<std::size_t>(i)].m_isDefunct)
+        const std::size_t ui(static_cast<std::size_t>(i));
+        if (0u != filters[ui].isDefunct)
             continue;
 
-        const std::size_t ui(static_cast<std::size_t>(i));
         const Cluster *const pParentCluster(relations[ui].m_pCluster);
         const ClusterFitResult &parentClusterFitResult(relations[ui].m_fitResult);
-        const unsigned int parentOuterLayer(relations[ui].m_outerLayer);
+        const CartesianVector &parentFitDir(parentClusterFitResult.GetDirection());
+        const unsigned int parentOuterLayer(filters[ui].outerLayer);
         const CartesianVector &parentOuterCentroid(relations[ui].m_outerCentroid);
         const bool isParentFineGranularity(relations[ui].m_isFine);
         const float parentMipFraction(relations[ui].m_mipFraction);
@@ -202,34 +223,35 @@ StatusCode LoopingTracksAlgorithm::Run()
 
         for (std::size_t j = ui + 1U; j < nRel; ++j)
         {
-            const FastLoopingRelation &relJ(relations[j]);
-            if (relJ.m_isDefunct)
+            const LoopingFilter &fj(filters[j]);
+            if (0u != fj.isDefunct)
                 continue;
 
-            const unsigned int daughterOuterLayer(relJ.m_outerLayer);
+            const unsigned int daughterOuterLayer(fj.outerLayer);
             const unsigned int outerLayerDifference((parentOuterLayer > daughterOuterLayer) ?
                 (parentOuterLayer - daughterOuterLayer) : (daughterOuterLayer - parentOuterLayer));
 
             if (outerLayerDifference > m_maxOuterLayerDifference)
                 continue;
 
+            const FastLoopingRelation &relJ(relations[j]);
             const CartesianVector centroidDifference(parentOuterCentroid - relJ.m_outerCentroid);
             if (centroidDifference.GetMagnitudeSquared() > maxCentSlackSq)
-                continue;
-
-            if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
                 continue;
 
             const bool isFineGranularity(isParentFineGranularity && relJ.m_isFine);
             const ClusterFitResult &daughterClusterFitResult(relJ.m_fitResult);
 
             const float fitDirectionDotProductCut(isFineGranularity ? m_fitDirectionDotProductCutFine : m_fitDirectionDotProductCutCoarse);
-            const float fitDirectionDotProduct(parentClusterFitResult.GetDirection().GetDotProduct(daughterClusterFitResult.GetDirection()));
+            const float fitDirectionDotProduct(parentFitDir.GetDotProduct(daughterClusterFitResult.GetDirection()));
 
             if (fitDirectionDotProduct > fitDirectionDotProductCut)
                 continue;
 
-            if (std::fabs(centroidDifference.GetDotProduct(daughterClusterFitResult.GetDirection() - parentClusterFitResult.GetDirection())) < eps)
+            if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
+                continue;
+
+            if (std::fabs(centroidDifference.GetDotProduct(daughterClusterFitResult.GetDirection() - parentFitDir)) < eps)
                 continue;
 
             // Evaluate O(1) non-throwing fit approach + good features BEFORE O(H_i * H_j) outer layer hit distance
@@ -276,6 +298,7 @@ StatusCode LoopingTracksAlgorithm::Run()
             FastLoopingRelation &bestRel(relations[static_cast<std::size_t>(bestIdx)]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, bestRel.m_pCluster));
             bestRel.m_isDefunct = true;
+            filters[static_cast<std::size_t>(bestIdx)].isDefunct = 1u;
 
             ClusterFitResult clusterFitResult;
             (void) ClusterFitHelper::FitEnd(pParentCluster, m_nLayersToFit, clusterFitResult);
@@ -283,6 +306,7 @@ StatusCode LoopingTracksAlgorithm::Run()
             if (clusterFitResult.IsFitSuccessful() && (clusterFitResult.GetChi2() < m_fitChi2Cut))
             {
                 PopulateLoopingRelation(pGeometry, pParentCluster, clusterFitResult, relations[ui]);
+                filters[ui].outerLayer = relations[ui].m_outerLayer;
                 --i;
             }
         }

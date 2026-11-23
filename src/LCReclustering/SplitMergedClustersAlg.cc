@@ -84,6 +84,9 @@ StatusCode SplitMergedClustersAlg::Run()
         float bestReclusterChi(chi);
         float bestReclusterChi2(chi2);
         std::string bestReclusterListName(originalClustersListName);
+        const bool canDeduplicate(m_minChi2Improvement >= 0.f);
+        if (canDeduplicate)
+            m_partitionCache.Reset();
 
         for (StringVector::const_iterator clusteringIter = m_clusteringAlgorithms.begin(), clusteringIterEnd = m_clusteringAlgorithms.end();
             clusteringIter != clusteringIterEnd; ++clusteringIter)
@@ -96,6 +99,21 @@ StatusCode SplitMergedClustersAlg::Run()
 
             if (pReclusterList->empty())
                 continue;
+
+            std::size_t trialCacheIdx(0u);
+            if (canDeduplicate)
+            {
+                const ReclusterPartitionCache::TrialOutcome *const pCached(m_partitionCache.FindOrInsert(pReclusterList, trialCacheIdx));
+                if (nullptr != pCached)
+                {
+                    if (pCached->m_hasChi2ForHalt && m_usingOrderedAlgorithms &&
+                        (bestReclusterChi2 < m_bestChi2ForReclusterHalt) && (pCached->m_reclusterChi2 > m_currentChi2ForReclusterHalt))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_associationAlgorithmName));
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_trackClusterAssociationAlgName));
@@ -111,6 +129,8 @@ StatusCode SplitMergedClustersAlg::Run()
 
             // Are recluster candidates good enough to justify replacing original clusters?
             const float reclusterChi2(reclusterResult.GetChi2PerDof());
+            if (canDeduplicate)
+                m_partitionCache.RecordHaltChi2(trialCacheIdx, reclusterChi2);
 
             if ((bestReclusterChi2 - reclusterChi2 > m_minChi2Improvement) && (reclusterChi2 < chi2Cut))
             {

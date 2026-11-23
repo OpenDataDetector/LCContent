@@ -10,6 +10,8 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "LCHelpers/ReclusterHelper.h"
+
 namespace lc_content
 {
 
@@ -50,6 +52,8 @@ private:
     float                   m_minChiForForcedClustering;            ///< The min chi value required to use forced clustering
     float                   m_minForcedChi2Improvement;             ///< The min improvement in chi2 required to use forced clustering
     float                   m_maxForcedChi2;                        ///< The max allowed chi2 value to use forced clustering
+
+    ReclusterPartitionCache m_partitionCache;                       ///< Reusable exact trial partition deduplication cache
 };
 
 } // namespace lc_content
