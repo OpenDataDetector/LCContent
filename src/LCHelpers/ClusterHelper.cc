@@ -10,6 +10,9 @@
 
 #include "LCHelpers/ClusterHelper.h"
 
+#include <cstdint>
+#include <vector>
+
 using namespace pandora;
 
 namespace lc_content
@@ -47,17 +50,21 @@ float ClusterHelper::GetDistanceToClosestHit(const ClusterFitResult &clusterFitR
     float minDistanceSquared(std::numeric_limits<float>::max());
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
 
-    for (unsigned int iLayer = startLayer; iLayer <= endLayer; ++iLayer)
+    OrderedCaloHitList::const_iterator iter(orderedCaloHitList.lower_bound(startLayer));
+    const OrderedCaloHitList::const_iterator iterEnd(orderedCaloHitList.end());
+
+    if ((iter == iterEnd) || (iter->first > endLayer))
+        return std::numeric_limits<float>::max();
+
+    const CartesianVector &fitIntercept(clusterFitResult.GetIntercept());
+    const CartesianVector &fitDirection(clusterFitResult.GetDirection());
+
+    for (; (iter != iterEnd) && (iter->first <= endLayer); ++iter)
     {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
-
-        if (orderedCaloHitList.end() == iter)
-            continue;
-
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
-            const CartesianVector interceptDifference((*hitIter)->GetPositionVector() - clusterFitResult.GetIntercept());
-            const float distanceSquared(interceptDifference.GetCrossProduct(clusterFitResult.GetDirection()).GetMagnitudeSquared());
+            const CartesianVector interceptDifference((*hitIter)->GetPositionVector() - fitIntercept);
+            const float distanceSquared(interceptDifference.GetCrossProduct(fitDirection).GetMagnitudeSquared());
 
             if (distanceSquared < minDistanceSquared)
             {
@@ -124,15 +131,19 @@ float ClusterHelper::GetDistanceToClosestCentroid(const ClusterFitResult &cluste
     float minDistanceSquared(std::numeric_limits<float>::max());
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
 
-    for (unsigned int iLayer = startLayer; iLayer <= endLayer; ++iLayer)
+    OrderedCaloHitList::const_iterator iter(orderedCaloHitList.lower_bound(startLayer));
+    const OrderedCaloHitList::const_iterator iterEnd(orderedCaloHitList.end());
+
+    if ((iter == iterEnd) || (iter->first > endLayer))
+        return std::numeric_limits<float>::max();
+
+    const CartesianVector &fitIntercept(clusterFitResult.GetIntercept());
+    const CartesianVector &fitDirection(clusterFitResult.GetDirection());
+
+    for (; (iter != iterEnd) && (iter->first <= endLayer); ++iter)
     {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
-
-        if (orderedCaloHitList.end() == iter)
-            continue;
-
-        const CartesianVector interceptDifference(pCluster->GetCentroid(iLayer) - clusterFitResult.GetIntercept());
-        const float distanceSquared(interceptDifference.GetCrossProduct(clusterFitResult.GetDirection()).GetMagnitudeSquared());
+        const CartesianVector interceptDifference(pCluster->GetCentroid(iter->first) - fitIntercept);
+        const float distanceSquared(interceptDifference.GetCrossProduct(fitDirection).GetMagnitudeSquared());
 
         if (distanceSquared < minDistanceSquared)
         {
@@ -158,42 +169,50 @@ StatusCode ClusterHelper::GetDistanceToClosestCentroid(const Cluster *const pClu
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
 
-    std::vector<CartesianVector> centroidsI;
-    centroidsI.reserve(orderedCaloHitListI.size());
-    std::vector<CartesianVector> centroidsJCommon;
-    centroidsJCommon.reserve(std::min(orderedCaloHitListI.size(), orderedCaloHitListJ.size()));
+    thread_local std::vector<CartesianVector> t_centroidsI;
+    thread_local std::vector<CartesianVector> t_centroidsJCommon;
+    t_centroidsJCommon.clear();
 
     OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin();
     const OrderedCaloHitList::const_iterator iterJEnd = orderedCaloHitListJ.end();
 
-    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end();
+         (iterI != iterIEnd) && (iterJ != iterJEnd); ++iterI)
     {
         const unsigned int layerI(iterI->first);
-        centroidsI.push_back(pClusterI->GetCentroid(layerI));
 
         while ((iterJ != iterJEnd) && (iterJ->first < layerI))
             ++iterJ;
 
         if ((iterJ != iterJEnd) && (iterJ->first == layerI))
         {
-            centroidsJCommon.push_back(pClusterJ->GetCentroid(layerI));
+            t_centroidsJCommon.push_back(pClusterJ->GetCentroid(layerI));
             ++iterJ;
         }
     }
 
-    if (centroidsJCommon.empty())
+    if (t_centroidsJCommon.empty())
         return STATUS_CODE_NOT_FOUND;
+
+    t_centroidsI.clear();
+    if (t_centroidsI.capacity() < orderedCaloHitListI.size())
+        t_centroidsI.reserve(orderedCaloHitListI.size());
+
+    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+    {
+        t_centroidsI.push_back(pClusterI->GetCentroid(iterI->first));
+    }
 
     bool distanceFound(false);
     float minDistanceSquared(std::numeric_limits<float>::max());
 
-    for (size_t i = 0, iEnd = centroidsI.size(); i < iEnd; ++i)
+    for (size_t i = 0, iEnd = t_centroidsI.size(); i < iEnd; ++i)
     {
-        const CartesianVector &centroidI(centroidsI[i]);
+        const CartesianVector &centroidI(t_centroidsI[i]);
 
-        for (size_t j = 0, jEnd = centroidsJCommon.size(); j < jEnd; ++j)
+        for (size_t j = 0, jEnd = t_centroidsJCommon.size(); j < jEnd; ++j)
         {
-            const float distanceSquared(centroidI.GetDistanceSquared(centroidsJCommon[j]));
+            const float distanceSquared(centroidI.GetDistanceSquared(t_centroidsJCommon[j]));
 
             if (distanceSquared < minDistanceSquared)
             {
@@ -214,6 +233,28 @@ StatusCode ClusterHelper::GetDistanceToClosestCentroid(const Cluster *const pClu
 
 CartesianVector ClusterHelper::GetClusterBoundingSphere(const Cluster *const pCluster, float &radius)
 {
+    struct SphereCacheEntry
+    {
+        uint64_t        m_epoch = 0ULL;
+        CartesianVector m_centre = CartesianVector(0.f, 0.f, 0.f);
+        float           m_radius = 0.f;
+    };
+
+    constexpr uint32_t SPHERE_CACHE_MASK = 8191u;
+    thread_local std::vector<SphereCacheEntry> t_sphereCache;
+
+    const uint64_t epoch(pCluster->GetFitCacheEpoch());
+    const uint32_t slot(static_cast<uint32_t>((epoch * 0x9E3779B97F4A7C15ULL) >> 32) & SPHERE_CACHE_MASK);
+    if (!t_sphereCache.empty())
+    {
+        const SphereCacheEntry &cached(t_sphereCache[slot]);
+        if (cached.m_epoch == epoch)
+        {
+            radius = cached.m_radius;
+            return cached.m_centre;
+        }
+    }
+
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
 
     float sumX(0.f), sumY(0.f), sumZ(0.f);
@@ -253,6 +294,12 @@ CartesianVector ClusterHelper::GetClusterBoundingSphere(const Cluster *const pCl
     }
 
     radius = std::sqrt(maxDistanceSquared);
+    if (t_sphereCache.empty())
+        t_sphereCache.resize(SPHERE_CACHE_MASK + 1u);
+    SphereCacheEntry &dst(t_sphereCache[slot]);
+    dst.m_epoch = epoch;
+    dst.m_centre = centre;
+    dst.m_radius = radius;
     return centre;
 }
 
@@ -269,13 +316,20 @@ StatusCode ClusterHelper::GetClosestIntraLayerDistance(const Cluster *const pClu
     const OrderedCaloHitList &orderedCaloHitListI(pClusterI->GetOrderedCaloHitList());
     const OrderedCaloHitList &orderedCaloHitListJ(pClusterJ->GetOrderedCaloHitList());
 
-    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end(); iterI != iterIEnd; ++iterI)
+    OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.begin();
+    const OrderedCaloHitList::const_iterator iterJEnd = orderedCaloHitListJ.end();
+
+    for (OrderedCaloHitList::const_iterator iterI = orderedCaloHitListI.begin(), iterIEnd = orderedCaloHitListI.end();
+         (iterI != iterIEnd) && (iterJ != iterJEnd); ++iterI)
     {
         const unsigned int pseudoLayer(iterI->first);
-        OrderedCaloHitList::const_iterator iterJ = orderedCaloHitListJ.find(pseudoLayer);
+        while ((iterJ != iterJEnd) && (iterJ->first < pseudoLayer))
+            ++iterJ;
 
-        if (orderedCaloHitListJ.end() == iterJ)
+        if ((iterJ == iterJEnd) || (iterJ->first != pseudoLayer))
             continue;
+
+        ++iterJ;
 
         const CartesianVector centroidI(pClusterI->GetCentroid(pseudoLayer));
         const CartesianVector centroidJ(pClusterJ->GetCentroid(pseudoLayer));

@@ -36,21 +36,38 @@ namespace
         return ((dx * dx) + (dy * dy)) + (dz * dz);
     }
 
+    inline bool PassesCosCutFast(const CartesianVector &hitExpDir, const float hitExpDirMagSq,
+        const CartesianVector &initialDir, const float initialDirMagSq, const float minCosOpeningAngle)
+    {
+        const float magnitudesSquared(hitExpDirMagSq * initialDirMagSq);
+        if (magnitudesSquared < std::numeric_limits<float>::epsilon())
+            throw StatusCodeException(STATUS_CODE_NOT_INITIALIZED);
+
+        if (0.f == minCosOpeningAngle)
+        {
+            const float dot(hitExpDir.GetDotProduct(initialDir));
+            if (dot < -1.e-30f)
+                return false;
+            if (dot > 1.e-30f)
+                return true;
+        }
+        return !(hitExpDir.GetCosOpeningAngle(initialDir) < minCosOpeningAngle);
+    }
+
     inline float EvaluateDistanceToHost(const CartesianVector *const centroids, const uint32_t centroidCount,
-        const Cluster *const pCluster, const CartesianVector &initialDir, const CaloHit *const pCaloHit,
-        const float minCosOpeningAngle, const float maxAllowedDist)
+        const Cluster *const pCluster, const CartesianVector &initialDir, const float initialDirMagSq,
+        const CartesianVector &hitPosition, const CartesianVector &hitExpDir, const float hitExpDirMagSq,
+        const float minCosOpeningAngle, const float maxAllowedDistSqSlack)
     {
         if (0u == centroidCount)
         {
-            if (pCaloHit->GetExpectedDirection().GetCosOpeningAngle(pCluster->GetInitialDirection()) < minCosOpeningAngle)
-                return std::numeric_limits<float>::max();
+            (void) hitExpDir.GetCosOpeningAngle(pCluster->GetInitialDirection());
             return std::numeric_limits<float>::max();
         }
 
-        if (pCaloHit->GetExpectedDirection().GetCosOpeningAngle(initialDir) < minCosOpeningAngle)
+        if (!PassesCosCutFast(hitExpDir, hitExpDirMagSq, initialDir, initialDirMagSq, minCosOpeningAngle))
             return std::numeric_limits<float>::max();
 
-        const CartesianVector &hitPosition(pCaloHit->GetPositionVector());
         float minDistanceSquared(std::numeric_limits<float>::max());
 
         for (uint32_t i = 0u; i < centroidCount; ++i)
@@ -60,8 +77,7 @@ namespace
                 minDistanceSquared = distanceSquared;
         }
 
-        const float slackBound(maxAllowedDist * 1.0001f + 1e-3f);
-        if (minDistanceSquared > (slackBound * slackBound))
+        if (minDistanceSquared > maxAllowedDistSqSlack)
             return std::numeric_limits<float>::max();
 
         return std::sqrt(minDistanceSquared);
@@ -82,6 +98,7 @@ void IsolatedHitMergingAlgorithm::EnsureHostCentroids(HostClusterRecord &hInfo)
         return;
 
     hInfo.initialDir = pCluster->GetInitialDirection();
+    hInfo.initialDirMagSq = hInfo.initialDir.GetMagnitudeSquared();
     const uint32_t startOffset(static_cast<uint32_t>(m_centroidsPool.size()));
     hInfo.centroidOffset = startOffset;
 
@@ -267,18 +284,19 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
         const float spanY((gMaxY + pad + 1.f) - gridOrigY);
         const float spanZ((gMaxZ + pad + 1.f) - gridOrigZ);
         const float maxSpan(std::max(spanX, std::max(spanY, spanZ)));
-        const float cellSize(std::max(pad + 1.f, (maxSpan / 28.f) + 1.f));
+        const float cellSize(std::max(pad + 1.f, (maxSpan / 46.f) + 1.f));
         invGridCell = 1.f / cellSize;
 
-        gridNx = std::max(1, std::min(30, static_cast<int>(std::floor(spanX * invGridCell)) + 1));
-        gridNy = std::max(1, std::min(30, static_cast<int>(std::floor(spanY * invGridCell)) + 1));
-        gridNz = std::max(1, std::min(30, static_cast<int>(std::floor(spanZ * invGridCell)) + 1));
+        gridNx = std::max(1, std::min(48, static_cast<int>(std::floor(spanX * invGridCell)) + 1));
+        gridNy = std::max(1, std::min(48, static_cast<int>(std::floor(spanY * invGridCell)) + 1));
+        gridNz = std::max(1, std::min(48, static_cast<int>(std::floor(spanZ * invGridCell)) + 1));
 
         const size_t totalCells(static_cast<size_t>(gridNx * gridNy * gridNz));
         if (m_gridCells.size() < totalCells)
             m_gridCells.resize(totalCells);
-        for (size_t ci = 0; ci < totalCells; ++ci)
-            m_gridCells[ci].clear();
+        for (size_t ti = 0, tiEnd = m_touchedGridCells.size(); ti < tiEnd; ++ti)
+            m_gridCells[m_touchedGridCells[ti]].clear();
+        m_touchedGridCells.clear();
 
         // Populate cells in strictly ascending j order so every cell's candidate list is pre-sorted with zero duplicates
         for (uint32_t j = 0u; j < static_cast<uint32_t>(nClusters); ++j)
@@ -307,7 +325,13 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                 {
                     const size_t rowBase(static_cast<size_t>((iz * gridNy + iy) * gridNx));
                     for (int ix = ix0; ix <= ix1; ++ix)
-                        m_gridCells[rowBase + static_cast<size_t>(ix)].push_back(j);
+                    {
+                        const uint32_t cid(static_cast<uint32_t>(rowBase + static_cast<size_t>(ix)));
+                        std::vector<uint32_t> &cellVec(m_gridCells[cid]);
+                        if (cellVec.empty())
+                            m_touchedGridCells.push_back(cid);
+                        cellVec.push_back(j);
+                    }
                 }
             }
         }
@@ -343,11 +367,17 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
             {
                 const CaloHit *const pCaloHit(*hitIter);
                 const CartesianVector &hitPos(pCaloHit->GetPositionVector());
+                const CartesianVector &hitExpDir(pCaloHit->GetExpectedDirection());
+                const float hitExpDirMagSq(hitExpDir.GetMagnitudeSquared());
                 const float hx(hitPos.GetX()), hy(hitPos.GetY()), hz(hitPos.GetZ());
 
                 const Cluster *pBestHostCluster(NULL);
                 float bestHostClusterEnergy(0.f);
                 float minDistance(m_maxRecombinationDistance);
+                float boxSlack(minDistance * 1.0001f + 1e-2f);
+                float boxSlackSq(boxSlack * boxSlack);
+                float evalSlack(minDistance * 1.0001f + 1e-3f);
+                float evalSlackSq(evalSlack * evalSlack);
 
                 if (useGridPart1)
                 {
@@ -367,12 +397,12 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                                 if ((NULL == pNewHostCluster) || (hInfo.nCaloHits < nCaloHits))
                                     continue;
 
-                                const float boxSlack(minDistance * 1.0001f + 1e-2f);
-                                if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > (boxSlack * boxSlack))
+                                if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > boxSlackSq)
                                     continue;
 
                                 const float distance(EvaluateDistanceToHost(poolBase + hInfo.centroidOffset, hInfo.centroidCount,
-                                    pNewHostCluster, hInfo.initialDir, pCaloHit, m_minCosOpeningAngle, minDistance));
+                                    pNewHostCluster, hInfo.initialDir, hInfo.initialDirMagSq, hitPos, hitExpDir, hitExpDirMagSq,
+                                    m_minCosOpeningAngle, evalSlackSq));
                                 if (distance > minDistance)
                                     continue;
 
@@ -380,6 +410,10 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                                 if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))
                                 {
                                     minDistance = distance;
+                                    boxSlack = minDistance * 1.0001f + 1e-2f;
+                                    boxSlackSq = boxSlack * boxSlack;
+                                    evalSlack = minDistance * 1.0001f + 1e-3f;
+                                    evalSlackSq = evalSlack * evalSlack;
                                     pBestHostCluster = pNewHostCluster;
                                     bestHostClusterEnergy = hostClusterEnergy;
                                 }
@@ -401,12 +435,12 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                         if (0u == hInfo.centroidCount)
                             continue;
 
-                        const float boxSlack(minDistance * 1.0001f + 1e-2f);
-                        if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > (boxSlack * boxSlack))
+                        if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > boxSlackSq)
                             continue;
 
                         const float distance(EvaluateDistanceToHost(m_centroidsPool.data() + hInfo.centroidOffset, hInfo.centroidCount,
-                            pNewHostCluster, hInfo.initialDir, pCaloHit, m_minCosOpeningAngle, minDistance));
+                            pNewHostCluster, hInfo.initialDir, hInfo.initialDirMagSq, hitPos, hitExpDir, hitExpDirMagSq,
+                            m_minCosOpeningAngle, evalSlackSq));
                         if (distance > minDistance)
                             continue;
 
@@ -415,6 +449,10 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                         if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))
                         {
                             minDistance = distance;
+                            boxSlack = minDistance * 1.0001f + 1e-2f;
+                            boxSlackSq = boxSlack * boxSlack;
+                            evalSlack = minDistance * 1.0001f + 1e-3f;
+                            evalSlackSq = evalSlack * evalSlack;
                             pBestHostCluster = pNewHostCluster;
                             bestHostClusterEnergy = hostClusterEnergy;
                         }
@@ -480,11 +518,17 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
     {
         const CaloHit *const pCaloHit(m_availableIsolatedHits[hi]);
         const CartesianVector &hitPos(pCaloHit->GetPositionVector());
+        const CartesianVector &hitExpDir(pCaloHit->GetExpectedDirection());
+        const float hitExpDirMagSq(hitExpDir.GetMagnitudeSquared());
         const float hx(hitPos.GetX()), hy(hitPos.GetY()), hz(hitPos.GetZ());
 
         const Cluster *pBestHostCluster(NULL);
         float bestHostClusterEnergy(0.f);
         float minDistance(m_maxRecombinationDistance);
+        float boxSlack(minDistance * 1.0001f + 1e-2f);
+        float boxSlackSq(boxSlack * boxSlack);
+        float evalSlack(minDistance * 1.0001f + 1e-3f);
+        float evalSlackSq(evalSlack * evalSlack);
 
         if (useGridPart2)
         {
@@ -503,12 +547,12 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                         if (NULL == pCluster)
                             continue;
 
-                        const float boxSlack(minDistance * 1.0001f + 1e-2f);
-                        if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > (boxSlack * boxSlack))
+                        if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > boxSlackSq)
                             continue;
 
                         const float distance(EvaluateDistanceToHost(poolBase + hInfo.centroidOffset, hInfo.centroidCount,
-                            pCluster, hInfo.initialDir, pCaloHit, m_minCosOpeningAngle, minDistance));
+                            pCluster, hInfo.initialDir, hInfo.initialDirMagSq, hitPos, hitExpDir, hitExpDirMagSq,
+                            m_minCosOpeningAngle, evalSlackSq));
                         if (distance > minDistance)
                             continue;
 
@@ -516,6 +560,10 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                         if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))
                         {
                             minDistance = distance;
+                            boxSlack = minDistance * 1.0001f + 1e-2f;
+                            boxSlackSq = boxSlack * boxSlack;
+                            evalSlack = minDistance * 1.0001f + 1e-3f;
+                            evalSlackSq = evalSlack * evalSlack;
                             pBestHostCluster = pCluster;
                             bestHostClusterEnergy = hostClusterEnergy;
                         }
@@ -532,12 +580,12 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                 if ((NULL == pCluster) || (0u == hInfo.centroidCount))
                     continue;
 
-                const float boxSlack(minDistance * 1.0001f + 1e-2f);
-                if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > (boxSlack * boxSlack))
+                if (PointToBoxDistSq(hx, hy, hz, hInfo.minX, hInfo.minY, hInfo.minZ, hInfo.maxX, hInfo.maxY, hInfo.maxZ) > boxSlackSq)
                     continue;
 
                 const float distance(EvaluateDistanceToHost(poolBase + hInfo.centroidOffset, hInfo.centroidCount,
-                    pCluster, hInfo.initialDir, pCaloHit, m_minCosOpeningAngle, minDistance));
+                    pCluster, hInfo.initialDir, hInfo.initialDirMagSq, hitPos, hitExpDir, hitExpDirMagSq,
+                    m_minCosOpeningAngle, evalSlackSq));
                 if (distance > minDistance)
                     continue;
 
@@ -546,6 +594,10 @@ StatusCode IsolatedHitMergingAlgorithm::Run()
                 if ((distance < minDistance) || ((distance == minDistance) && (hostClusterEnergy > bestHostClusterEnergy)))
                 {
                     minDistance = distance;
+                    boxSlack = minDistance * 1.0001f + 1e-2f;
+                    boxSlackSq = boxSlack * boxSlack;
+                    evalSlack = minDistance * 1.0001f + 1e-3f;
+                    evalSlackSq = evalSlack * evalSlack;
                     pBestHostCluster = pCluster;
                     bestHostClusterEnergy = hostClusterEnergy;
                 }

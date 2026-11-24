@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <immintrin.h>
 #include <limits>
 #include <vector>
 
@@ -24,7 +26,53 @@ using namespace pandora;
 namespace lc_content
 {
 
-ProximityBasedMergingAlgorithm::ClusterMergeInfo::ClusterMergeInfo(const Cluster *const pClu) :
+namespace
+{
+    inline float HorizontalMax256(const __m256 v)
+    {
+        const __m128 lo(_mm256_castps256_ps128(v));
+        const __m128 hi(_mm256_extractf128_ps(v, 1));
+        __m128 m(_mm_max_ps(lo, hi));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        return _mm_cvtss_f32(m);
+    }
+
+    inline float HorizontalMin256(const __m256 v)
+    {
+        const __m128 lo(_mm256_castps256_ps128(v));
+        const __m128 hi(_mm256_extractf128_ps(v, 1));
+        __m128 m(_mm_min_ps(lo, hi));
+        m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_min_ss(m, _mm_shuffle_ps(m, m, 1));
+        return _mm_cvtss_f32(m);
+    }
+
+    inline float ComputeMaxDaughterEnergy(const float trackEnergySum, const float hadronicEnergy,
+        const float sigmaE, const float chi0Sq, const float maxChi, const float maxDChi2)
+    {
+        if (!(trackEnergySum > 0.f) || (sigmaE < std::numeric_limits<float>::epsilon()))
+            return std::numeric_limits<float>::max();
+
+        const float scale(trackEnergySum + std::fabs(hadronicEnergy) + sigmaE * (std::fabs(maxChi) + 1.f));
+        const float slack(scale * 1.e-4f + 1.e-2f);
+        float maxDE((trackEnergySum + maxChi * sigmaE - hadronicEnergy) + slack);
+
+        const float maxChi2(chi0Sq + maxDChi2);
+        if (maxChi2 < -1.e-3f)
+            return -std::numeric_limits<float>::max();
+
+        const float maxAbsChi(std::sqrt(std::max(0.f, maxChi2)) * 1.0002f + 1.e-4f);
+        const float lim2((trackEnergySum + maxAbsChi * sigmaE - hadronicEnergy) + slack);
+        if (lim2 < maxDE)
+            maxDE = lim2;
+        return maxDE;
+    }
+} // namespace
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+ProximityBasedMergingAlgorithm::ClusterMergeInfo::ClusterMergeInfo(const Cluster *const pClu, const float hadEnergyRes, const uint8_t initMergeState) :
     pCluster(pClu),
     centre(0.f, 0.f, 0.f),
     dir0(0.f, 0.f, 0.f),
@@ -55,28 +103,54 @@ ProximityBasedMergingAlgorithm::ClusterMergeInfo::ClusterMergeInfo(const Cluster
     layerBoxBase(0u),
     hadronicEnergy(pClu->GetHadronicEnergy()),
     trackEnergySum(0.f),
+    sigmaE(0.f),
+    chi0Sq(0.f),
+    canMergeState(initMergeState),
     geomValid(false),
     sweptValid(false),
     sphereValid(false),
     showerStartValid(false),
-    canMerge(true),
     hasTracks(!pClu->GetAssociatedTrackList().empty())
 {
     const TrackList &trackList(pClu->GetAssociatedTrackList());
     for (TrackList::const_iterator tIter = trackList.begin(), tIterEnd = trackList.end(); tIter != tIterEnd; ++tIter)
         trackEnergySum += (*tIter)->GetEnergyAtDca();
+
+    if (trackEnergySum > 0.f)
+    {
+        sigmaE = hadEnergyRes * trackEnergySum / std::sqrt(trackEnergySum);
+        if (!(sigmaE < std::numeric_limits<float>::epsilon()))
+        {
+            const float chi0((hadronicEnergy - trackEnergySum) / sigmaE);
+            chi0Sq = chi0 * chi0;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+bool ProximityBasedMergingAlgorithm::EnsureCanMerge(ClusterMergeInfo &info) const
+{
+    if (0u != info.canMergeState)
+        return (1u == info.canMergeState);
+
+    const bool ok(ClusterHelper::CanMergeCluster(this->GetPandora(), info.pCluster, m_canMergeMinMipFraction, m_canMergeMaxRms));
+    info.canMergeState = ok ? 1u : 2u;
+    return ok;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::Init(const std::size_t nClusters, const unsigned int genDistLayers)
 {
-    m_nWords = (nClusters + 63u) >> 6u;
+    m_nWords = (((nClusters + 63u) >> 6u) + 3u) & ~std::size_t(3u);
     m_genDistLayers = genDistLayers;
     m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
     m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
     m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
     m_layerSlabs.assign(static_cast<std::size_t>(N_LAYERS) * m_nWords, 0ULL);
+    m_layerWordLo.assign(static_cast<std::size_t>(N_LAYERS), 0xFFFFu);
+    m_layerWordHi.assign(static_cast<std::size_t>(N_LAYERS), 0u);
     m_xLo.resize(nClusters);
     m_xHi.resize(nClusters);
     m_yLo.resize(nClusters);
@@ -85,12 +159,14 @@ void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::Init(const std::size_t 
     m_zHi.resize(nClusters);
     m_lLo.resize(nClusters);
     m_lHi.resize(nClusters);
+    m_inIndex.assign(nClusters, 0u);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::InsertCluster(const std::size_t idx, const ClusterMergeInfo &info)
 {
+    m_inIndex[idx] = 1u;
     const std::size_t w(idx >> 6u);
     const uint64_t bit(1ULL << (idx & 63u));
     const int xLo(SlabUnit(info.uMinX)), xHi(SlabUnit(info.uMaxX));
@@ -110,14 +186,27 @@ void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::InsertCluster(const std
         m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
     for (int s = zLo; s <= zHi; ++s)
         m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+
+    const uint16_t wBlockLo(static_cast<uint16_t>(w & ~std::size_t(3u)));
+    const uint16_t wBlockHi(static_cast<uint16_t>(w | std::size_t(3u)));
     for (int s = lLo; s <= lHi; ++s)
+    {
         m_layerSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+        if (wBlockLo < m_layerWordLo[static_cast<std::size_t>(s)])
+            m_layerWordLo[static_cast<std::size_t>(s)] = wBlockLo;
+        if (wBlockHi > m_layerWordHi[static_cast<std::size_t>(s)])
+            m_layerWordHi[static_cast<std::size_t>(s)] = wBlockHi;
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::RemoveCluster(const std::size_t idx)
 {
+    if (0u == m_inIndex[idx])
+        return;
+
+    m_inIndex[idx] = 0u;
     const std::size_t w(idx >> 6u);
     const uint64_t mask(~(1ULL << (idx & 63u)));
     const int xLo(m_xLo[idx]), xHi(m_xHi[idx]);
@@ -139,6 +228,12 @@ void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::RemoveCluster(const std
 
 void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::ExpandCluster(const std::size_t idx, const ClusterMergeInfo &info)
 {
+    if (0u == m_inIndex[idx])
+    {
+        this->InsertCluster(idx, info);
+        return;
+    }
+
     const std::size_t w(idx >> 6u);
     const uint64_t bit(1ULL << (idx & 63u));
 
@@ -169,12 +264,26 @@ void ProximityBasedMergingAlgorithm::SpatialBitsetIndex::ExpandCluster(const std
     m_zLo[idx] = static_cast<uint8_t>(newZLo);
     m_zHi[idx] = static_cast<uint8_t>(newZHi);
 
+    const uint16_t wBlockLo(static_cast<uint16_t>(w & ~std::size_t(3u)));
+    const uint16_t wBlockHi(static_cast<uint16_t>(w | std::size_t(3u)));
     const int newLLo(std::min<int>(m_lLo[idx], ClampLayer(static_cast<int>(info.innerLayer) - static_cast<int>(m_genDistLayers))));
     const int newLHi(std::max<int>(m_lHi[idx], ClampLayer(static_cast<int>(info.outerLayer))));
     for (int s = newLLo; s < static_cast<int>(m_lLo[idx]); ++s)
+    {
         m_layerSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+        if (wBlockLo < m_layerWordLo[static_cast<std::size_t>(s)])
+            m_layerWordLo[static_cast<std::size_t>(s)] = wBlockLo;
+        if (wBlockHi > m_layerWordHi[static_cast<std::size_t>(s)])
+            m_layerWordHi[static_cast<std::size_t>(s)] = wBlockHi;
+    }
     for (int s = static_cast<int>(m_lHi[idx]) + 1; s <= newLHi; ++s)
+    {
         m_layerSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+        if (wBlockLo < m_layerWordLo[static_cast<std::size_t>(s)])
+            m_layerWordLo[static_cast<std::size_t>(s)] = wBlockLo;
+        if (wBlockHi > m_layerWordHi[static_cast<std::size_t>(s)])
+            m_layerWordHi[static_cast<std::size_t>(s)] = wBlockHi;
+    }
     m_lLo[idx] = static_cast<uint8_t>(newLLo);
     m_lHi[idx] = static_cast<uint8_t>(newLHi);
 }
@@ -190,7 +299,7 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
     const Cluster *const pCluster(pInfo.pCluster);
     const OrderedCaloHitList &ohl(pCluster->GetOrderedCaloHitList());
 
-    const uint32_t hitStart(static_cast<uint32_t>(m_parentHitPool.size()));
+    const uint32_t hitStart(m_pPoolSize);
     pInfo.hitPoolOffset = hitStart;
 
     const unsigned int innerL(pInfo.innerLayer);
@@ -208,22 +317,28 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
     pInfo.layerBoxBase = boxBase;
     m_parentLayerBoxPool.resize(boxBase + nLayerBoxes, emptyBox);
 
+    const size_t minReq(static_cast<size_t>(hitStart) + static_cast<size_t>(pCluster->GetNCaloHits()) + 16u);
+    if (m_pPosX.size() < minReq)
+    {
+        const size_t newCap(std::max(minReq, m_pPosX.size() * 2u + 256u));
+        m_pPosX.resize(newCap, 0.f);
+        m_pPosY.resize(newCap, 0.f);
+        m_pPosZ.resize(newCap, 0.f);
+        m_pDirX.resize(newCap, 0.f);
+        m_pDirY.resize(newCap, 0.f);
+        m_pDirZ.resize(newCap, 0.f);
+    }
+
+    float *pxOut(m_pPosX.data() + hitStart);
+    float *pyOut(m_pPosY.data() + hitStart);
+    float *pzOut(m_pPosZ.data() + hitStart);
+    float *uxOut(m_pDirX.data() + hitStart);
+    float *uyOut(m_pDirY.data() + hitStart);
+    float *uzOut(m_pDirZ.data() + hitStart);
+
     float sumX(0.f), sumY(0.f), sumZ(0.f);
-    CartesianVector refDir(0.f, 0.f, 0.f);
-    bool hasRefDir(false);
-    float maxDeltaDirSq(0.f);
-    float maxDirNormSq(0.f);
-    float minDirNormSq(posInf);
     unsigned int filledSlot(0u);
-
-    float nMinX(2.f), nMaxX(-2.f), nMinY(2.f), nMaxY(-2.f), nMinZ(2.f), nMaxZ(-2.f);
-    float maxRho(0.f);
-    float minHitR(posInf);
-    float minMarginR(posInf);
-    bool unitBoundsOk(true);
-
-    const float parCut(m_maxParallelDistance);
-    const float perpCut(m_maxGenericDistance * 1.0002f + 1.e-2f);
+    uint32_t nHits(0u);
 
     for (OrderedCaloHitList::const_iterator iter = ohl.begin(), iterEnd = ohl.end(); iter != iterEnd; ++iter)
     {
@@ -232,7 +347,25 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
         {
             const unsigned int slot(layer - innerL);
             while (filledSlot <= slot)
-                m_parentLayerOffsetsPool[offsetBase + filledSlot++] = static_cast<uint32_t>(m_parentHitPool.size()) - hitStart;
+                m_parentLayerOffsetsPool[offsetBase + filledSlot++] = nHits;
+
+            const size_t layerNeed(static_cast<size_t>(hitStart) + static_cast<size_t>(nHits) + iter->second->size() + 16u);
+            if (layerNeed > m_pPosX.size())
+            {
+                const size_t newCap(std::max(layerNeed, m_pPosX.size() * 2u + 256u));
+                m_pPosX.resize(newCap, 0.f);
+                m_pPosY.resize(newCap, 0.f);
+                m_pPosZ.resize(newCap, 0.f);
+                m_pDirX.resize(newCap, 0.f);
+                m_pDirY.resize(newCap, 0.f);
+                m_pDirZ.resize(newCap, 0.f);
+                pxOut = m_pPosX.data() + hitStart;
+                pyOut = m_pPosY.data() + hitStart;
+                pzOut = m_pPosZ.data() + hitStart;
+                uxOut = m_pDirX.data() + hitStart;
+                uyOut = m_pDirY.data() + hitStart;
+                uzOut = m_pDirZ.data() + hitStart;
+            }
 
             float lMinX(posInf), lMinY(posInf), lMinZ(posInf);
             float lMaxX(-posInf), lMaxY(-posInf), lMaxZ(-posInf);
@@ -242,10 +375,17 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
                 const CaloHit *const pCaloHit(*hitIter);
                 const CartesianVector &pos(pCaloHit->GetPositionVector());
                 const CartesianVector &dir(pCaloHit->GetExpectedDirection());
-                m_parentHitPool.push_back(ParentHit{pos, dir});
 
                 const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
                 const float ux(dir.GetX()), uy(dir.GetY()), uz(dir.GetZ());
+
+                pxOut[nHits] = px;
+                pyOut[nHits] = py;
+                pzOut[nHits] = pz;
+                uxOut[nHits] = ux;
+                uyOut[nHits] = uy;
+                uzOut[nHits] = uz;
+                ++nHits;
 
                 sumX += px;
                 sumY += py;
@@ -257,69 +397,6 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
                 if (py > lMaxY) lMaxY = py;
                 if (pz < lMinZ) lMinZ = pz;
                 if (pz > lMaxZ) lMaxZ = pz;
-
-                const float dNormSq(ux * ux + uy * uy + uz * uz);
-                if (dNormSq > maxDirNormSq)
-                    maxDirNormSq = dNormSq;
-                if (dNormSq < minDirNormSq)
-                    minDirNormSq = dNormSq;
-
-                if (computeUnitBounds)
-                {
-                    const float rSq(px * px + py * py + pz * pz);
-                    if ((rSq > 1.e-6f) && (dNormSq > 1.e-12f))
-                    {
-                        const float rP(std::sqrt(rSq));
-                        const float invRp(1.f / rP);
-                        const float nx(px * invRp), ny(py * invRp), nz(pz * invRp);
-
-                        float invDirNorm(1.0001f);
-                        float epsU(0.f);
-                        if (std::fabs(dNormSq - 1.f) < 1.e-4f)
-                        {
-                            epsU = std::fabs(ux - nx) + std::fabs(uy - ny) + std::fabs(uz - nz) + 1.e-4f;
-                        }
-                        else
-                        {
-                            const float invExact(1.f / std::sqrt(dNormSq));
-                            invDirNorm = invExact * 1.0001f;
-                            epsU = std::fabs(ux * invExact - nx) + std::fabs(uy * invExact - ny) + std::fabs(uz * invExact - nz) + 1.e-4f;
-                        }
-
-                        const float parLim(parCut * invDirNorm);
-                        const float perpLim(perpCut * invDirNorm);
-                        const float rhoP(parLim * epsU + perpLim + 0.1f);
-                        const float marginR(rP - parLim - rhoP);
-
-                        if (nx < nMinX) nMinX = nx;
-                        if (nx > nMaxX) nMaxX = nx;
-                        if (ny < nMinY) nMinY = ny;
-                        if (ny > nMaxY) nMaxY = ny;
-                        if (nz < nMinZ) nMinZ = nz;
-                        if (nz > nMaxZ) nMaxZ = nz;
-                        if (rP < minHitR) minHitR = rP;
-                        if (marginR < minMarginR) minMarginR = marginR;
-                        if (rhoP > maxRho) maxRho = rhoP;
-                    }
-                    else
-                    {
-                        unitBoundsOk = false;
-                        minHitR = 0.f;
-                        minMarginR = -1.f;
-                    }
-                }
-
-                if (!hasRefDir)
-                {
-                    refDir = dir;
-                    hasRefDir = true;
-                }
-                else
-                {
-                    const float ddSq((dir - refDir).GetMagnitudeSquared());
-                    if (ddSq > maxDeltaDirSq)
-                        maxDeltaDirSq = ddSq;
-                }
             }
 
             if (lMinX <= lMaxX)
@@ -327,17 +404,16 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
         }
     }
 
-    const uint32_t nHits(static_cast<uint32_t>(m_parentHitPool.size()) - hitStart);
+    m_pPoolSize = hitStart + nHits;
     while (filledSlot < nLayerSlots)
         m_parentLayerOffsetsPool[offsetBase + filledSlot++] = nHits;
 
-    pInfo.dir0 = refDir;
-    pInfo.deltaDirMax = (maxDeltaDirSq > 0.f) ? (std::sqrt(maxDeltaDirSq) * 1.0001f + 1e-5f) : 1e-5f;
-    pInfo.dirNormMax = (std::fabs(maxDirNormSq - 1.f) < 1.e-4f) ? 1.0002f : (std::sqrt(maxDirNormSq) * 1.0001f + 1e-5f);
-    pInfo.minDirNormSq = (nHits > 0u) ? minDirNormSq : 0.f;
-
     if (0u == nHits)
     {
+        pInfo.dir0 = CartesianVector(0.f, 0.f, 0.f);
+        pInfo.deltaDirMax = 1e-5f;
+        pInfo.dirNormMax = 1.0001f;
+        pInfo.minDirNormSq = 0.f;
         pInfo.radius = 0.f;
         pInfo.centre = pCluster->GetCentroid(innerL);
         pInfo.minHitR = 0.f;
@@ -346,32 +422,162 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
         return;
     }
 
+    for (uint32_t pad = 0u; pad < 8u; ++pad)
+    {
+        pxOut[nHits + pad] = pxOut[0];
+        pyOut[nHits + pad] = pyOut[0];
+        pzOut[nHits + pad] = pzOut[0];
+        uxOut[nHits + pad] = uxOut[0];
+        uyOut[nHits + pad] = uyOut[0];
+        uzOut[nHits + pad] = uzOut[0];
+    }
+
+    const float cx(sumX / nHits), cy(sumY / nHits), cz(sumZ / nHits);
+    const CartesianVector centre(cx, cy, cz);
+    const float refUx(uxOut[0]), refUy(uyOut[0]), refUz(uzOut[0]);
+    pInfo.dir0 = CartesianVector(refUx, refUy, refUz);
+
+    const __m256 vCx(_mm256_set1_ps(cx));
+    const __m256 vCy(_mm256_set1_ps(cy));
+    const __m256 vCz(_mm256_set1_ps(cz));
+    const __m256 vRefUx(_mm256_set1_ps(refUx));
+    const __m256 vRefUy(_mm256_set1_ps(refUy));
+    const __m256 vRefUz(_mm256_set1_ps(refUz));
+
+    __m256 vMaxDirNormSq(_mm256_setzero_ps());
+    __m256 vMinDirNormSq(_mm256_set1_ps(posInf));
+    __m256 vMaxDeltaDirSq(_mm256_setzero_ps());
+    __m256 vMaxCentreDistSq(_mm256_setzero_ps());
+
+    bool unitBoundsOk(true);
+    __m256 vNMinX(_mm256_set1_ps(2.f)), vNMaxX(_mm256_set1_ps(-2.f));
+    __m256 vNMinY(_mm256_set1_ps(2.f)), vNMaxY(_mm256_set1_ps(-2.f));
+    __m256 vNMinZ(_mm256_set1_ps(2.f)), vNMaxZ(_mm256_set1_ps(-2.f));
+    __m256 vMinHitR(_mm256_set1_ps(posInf));
+    __m256 vMinMarginR(_mm256_set1_ps(posInf));
+    __m256 vMaxRho(_mm256_setzero_ps());
+
+    const __m256 vSignMask(_mm256_set1_ps(-0.f));
+    const __m256 vOne(_mm256_set1_ps(1.f));
+    const __m256 v1e4(_mm256_set1_ps(1.e-4f));
+    const __m256 v1e6(_mm256_set1_ps(1.e-6f));
+    const __m256 v1e12(_mm256_set1_ps(1.e-12f));
+    const __m256 v10001(_mm256_set1_ps(1.0001f));
+    const __m256 v0p1(_mm256_set1_ps(0.1f));
+    const __m256 vParCut(_mm256_set1_ps(m_maxParallelDistance));
+    const __m256 vPerpCut(_mm256_set1_ps(m_maxGenericDistance * 1.0002f + 1.e-2f));
+
+    for (uint32_t hi = 0u; hi < nHits; hi += 8u)
+    {
+        const __m256 px(_mm256_loadu_ps(pxOut + hi));
+        const __m256 py(_mm256_loadu_ps(pyOut + hi));
+        const __m256 pz(_mm256_loadu_ps(pzOut + hi));
+        const __m256 ux(_mm256_loadu_ps(uxOut + hi));
+        const __m256 uy(_mm256_loadu_ps(uyOut + hi));
+        const __m256 uz(_mm256_loadu_ps(uzOut + hi));
+
+        const __m256 dNormSq(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ux, ux), _mm256_mul_ps(uy, uy)), _mm256_mul_ps(uz, uz)));
+        vMaxDirNormSq = _mm256_max_ps(vMaxDirNormSq, dNormSq);
+        vMinDirNormSq = _mm256_min_ps(vMinDirNormSq, dNormSq);
+
+        const __m256 dux(_mm256_sub_ps(ux, vRefUx));
+        const __m256 duy(_mm256_sub_ps(uy, vRefUy));
+        const __m256 duz(_mm256_sub_ps(uz, vRefUz));
+        const __m256 ddSq(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dux, dux), _mm256_mul_ps(duy, duy)), _mm256_mul_ps(duz, duz)));
+        vMaxDeltaDirSq = _mm256_max_ps(vMaxDeltaDirSq, ddSq);
+
+        const __m256 dcx(_mm256_sub_ps(vCx, px));
+        const __m256 dcy(_mm256_sub_ps(vCy, py));
+        const __m256 dcz(_mm256_sub_ps(vCz, pz));
+        const __m256 cdSq(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dcx, dcx), _mm256_mul_ps(dcy, dcy)), _mm256_mul_ps(dcz, dcz)));
+        vMaxCentreDistSq = _mm256_max_ps(vMaxCentreDistSq, cdSq);
+
+        if (computeUnitBounds && unitBoundsOk)
+        {
+            const __m256 rSq(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, px), _mm256_mul_ps(py, py)), _mm256_mul_ps(pz, pz)));
+            const __m256 valid(_mm256_and_ps(_mm256_cmp_ps(rSq, v1e6, _CMP_GT_OQ), _mm256_cmp_ps(dNormSq, v1e12, _CMP_GT_OQ)));
+            if (0xFF != _mm256_movemask_ps(valid))
+            {
+                unitBoundsOk = false;
+            }
+            else
+            {
+                const __m256 rP(_mm256_sqrt_ps(rSq));
+                const __m256 invRp(_mm256_div_ps(vOne, rP));
+                const __m256 nx(_mm256_mul_ps(px, invRp));
+                const __m256 ny(_mm256_mul_ps(py, invRp));
+                const __m256 nz(_mm256_mul_ps(pz, invRp));
+
+                const __m256 absDiff1(_mm256_andnot_ps(vSignMask, _mm256_sub_ps(dNormSq, vOne)));
+                const __m256 isUnit(_mm256_cmp_ps(absDiff1, v1e4, _CMP_LT_OQ));
+
+                __m256 invDirNorm(v10001);
+                __m256 epsU;
+                if (0xFF == _mm256_movemask_ps(isUnit))
+                {
+                    epsU = _mm256_add_ps(
+                        _mm256_add_ps(
+                            _mm256_add_ps(_mm256_andnot_ps(vSignMask, _mm256_sub_ps(ux, nx)),
+                                          _mm256_andnot_ps(vSignMask, _mm256_sub_ps(uy, ny))),
+                            _mm256_andnot_ps(vSignMask, _mm256_sub_ps(uz, nz))),
+                        v1e4);
+                }
+                else
+                {
+                    const __m256 invExact(_mm256_div_ps(vOne, _mm256_sqrt_ps(dNormSq)));
+                    invDirNorm = _mm256_blendv_ps(_mm256_mul_ps(invExact, v10001), v10001, isUnit);
+                    const __m256 scale(_mm256_blendv_ps(invExact, vOne, isUnit));
+                    epsU = _mm256_add_ps(
+                        _mm256_add_ps(
+                            _mm256_add_ps(_mm256_andnot_ps(vSignMask, _mm256_sub_ps(_mm256_mul_ps(ux, scale), nx)),
+                                          _mm256_andnot_ps(vSignMask, _mm256_sub_ps(_mm256_mul_ps(uy, scale), ny))),
+                            _mm256_andnot_ps(vSignMask, _mm256_sub_ps(_mm256_mul_ps(uz, scale), nz))),
+                        v1e4);
+                }
+
+                const __m256 parLim(_mm256_mul_ps(vParCut, invDirNorm));
+                const __m256 perpLim(_mm256_mul_ps(vPerpCut, invDirNorm));
+                const __m256 rhoP(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(parLim, epsU), perpLim), v0p1));
+                const __m256 marginR(_mm256_sub_ps(_mm256_sub_ps(rP, parLim), rhoP));
+
+                vNMinX = _mm256_min_ps(vNMinX, nx);
+                vNMaxX = _mm256_max_ps(vNMaxX, nx);
+                vNMinY = _mm256_min_ps(vNMinY, ny);
+                vNMaxY = _mm256_max_ps(vNMaxY, ny);
+                vNMinZ = _mm256_min_ps(vNMinZ, nz);
+                vNMaxZ = _mm256_max_ps(vNMaxZ, nz);
+                vMinHitR = _mm256_min_ps(vMinHitR, rP);
+                vMinMarginR = _mm256_min_ps(vMinMarginR, marginR);
+                vMaxRho = _mm256_max_ps(vMaxRho, rhoP);
+            }
+        }
+    }
+
+    const float maxDirNormSq(HorizontalMax256(vMaxDirNormSq));
+    const float minDirNormSq(HorizontalMin256(vMinDirNormSq));
+    const float maxDeltaDirSq(HorizontalMax256(vMaxDeltaDirSq));
+    const float maxDistanceSquared(HorizontalMax256(vMaxCentreDistSq));
+
+    pInfo.deltaDirMax = (maxDeltaDirSq > 0.f) ? (std::sqrt(maxDeltaDirSq) * 1.0001f + 1e-5f) : 1e-5f;
+    pInfo.dirNormMax = (std::fabs(maxDirNormSq - 1.f) < 1.e-4f) ? 1.0002f : (std::sqrt(maxDirNormSq) * 1.0001f + 1e-5f);
+    pInfo.minDirNormSq = minDirNormSq;
+
     if (computeUnitBounds)
     {
         if (unitBoundsOk)
         {
-            pInfo.nMinX = nMinX; pInfo.nMaxX = nMaxX;
-            pInfo.nMinY = nMinY; pInfo.nMaxY = nMaxY;
-            pInfo.nMinZ = nMinZ; pInfo.nMaxZ = nMaxZ;
-            pInfo.maxRho = maxRho;
-            pInfo.minHitR = minHitR;
-            pInfo.minMarginR = minMarginR;
+            pInfo.nMinX = HorizontalMin256(vNMinX); pInfo.nMaxX = HorizontalMax256(vNMaxX);
+            pInfo.nMinY = HorizontalMin256(vNMinY); pInfo.nMaxY = HorizontalMax256(vNMaxY);
+            pInfo.nMinZ = HorizontalMin256(vNMinZ); pInfo.nMaxZ = HorizontalMax256(vNMaxZ);
+            pInfo.maxRho = HorizontalMax256(vMaxRho);
+            pInfo.minHitR = HorizontalMin256(vMinHitR);
+            pInfo.minMarginR = HorizontalMin256(vMinMarginR);
         }
         else
         {
             pInfo.minHitR = 0.f;
             pInfo.minMarginR = -1.f;
         }
-    }
-
-    const CartesianVector centre(sumX / nHits, sumY / nHits, sumZ / nHits);
-    float maxDistanceSquared(0.f);
-    const ParentHit *const hits(m_parentHitPool.data() + hitStart);
-    for (uint32_t hi = 0u; hi < nHits; ++hi)
-    {
-        const float d2(centre.GetDistanceSquared(hits[hi].pos));
-        if (d2 > maxDistanceSquared)
-            maxDistanceSquared = d2;
     }
 
     pInfo.centre = centre;
@@ -382,6 +588,7 @@ void ProximityBasedMergingAlgorithm::EnsureParentGeom(ClusterMergeInfo &pInfo, c
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 ProximityBasedMergingAlgorithm::ProximityBasedMergingAlgorithm() :
+    m_pPoolSize(0u),
     m_canMergeMinMipFraction(0.7f),
     m_canMergeMaxRms(5.f),
     m_minClusterInnerLayer(6),
@@ -436,7 +643,7 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         return STATUS_CODE_SUCCESS;
 
     m_clusterVector.clear();
-    m_clusterVector.reserve(pClusterList->size());
+    m_clusterVector.reserve(nNonEmpty);
     bool hasMergeableTrackless(false);
     bool hasMergeableAboveMinInner(false);
     size_t totalMergeableHits(0u);
@@ -462,9 +669,20 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
     const float maxBoundingSeparation(std::sqrt(m_maxGenericDistance * m_maxGenericDistance + m_maxParallelDistance * m_maxParallelDistance));
     const float hadronicEnergyResolution(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution());
+    float cachedBField(0.f);
+    bool bFieldValid(false);
 
-    m_parentHitPool.clear();
-    m_parentHitPool.reserve(totalMergeableHits + (totalMergeableHits >> 1u));
+    m_pPoolSize = 0u;
+    const size_t estPoolCap(totalMergeableHits + (totalMergeableHits >> 1u) + 32u);
+    if (m_pPosX.size() < estPoolCap)
+    {
+        m_pPosX.resize(estPoolCap, 0.f);
+        m_pPosY.resize(estPoolCap, 0.f);
+        m_pPosZ.resize(estPoolCap, 0.f);
+        m_pDirX.resize(estPoolCap, 0.f);
+        m_pDirY.resize(estPoolCap, 0.f);
+        m_pDirZ.resize(estPoolCap, 0.f);
+    }
     m_parentLayerOffsetsPool.clear();
     m_parentLayerBoxPool.clear();
     m_infos.clear();
@@ -472,29 +690,69 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
     m_parentFilters.resize(nClusters);
 
     bool anySigmaUnsafe(false);
+    float minTracklessHadEnergy(std::numeric_limits<float>::max());
+    unsigned int minDInner(std::numeric_limits<unsigned int>::max());
+    unsigned int maxDInner(0u);
+    unsigned int maxDOuter(0u);
+
     for (size_t k = 0; k < nClusters; ++k)
     {
-        m_infos.emplace_back(m_clusterVector[k]);
+        m_infos.emplace_back(m_clusterVector[k], hadronicEnergyResolution, 1u);
         const ClusterMergeInfo &ci(m_infos[k]);
-        uint8_t sigmaSafe(1u);
-        if (ci.trackEnergySum > 0.f)
+        if (!ci.hasTracks)
         {
-            const float sigmaE(hadronicEnergyResolution * ci.trackEnergySum / std::sqrt(ci.trackEnergySum));
-            if (sigmaE < std::numeric_limits<float>::epsilon())
-            {
-                sigmaSafe = 0u;
-                anySigmaUnsafe = true;
-            }
+            if (ci.hadronicEnergy < minTracklessHadEnergy)
+                minTracklessHadEnergy = ci.hadronicEnergy;
+            if (ci.innerLayer < minDInner)
+                minDInner = ci.innerLayer;
+            if (ci.innerLayer > maxDInner)
+                maxDInner = ci.innerLayer;
+            if (ci.outerLayer > maxDOuter)
+                maxDOuter = ci.outerLayer;
         }
-        m_parentFilters[k] = ParentLayerFilter{ci.innerLayer, ci.outerLayer, 0u, 1u, 0u, sigmaSafe};
+        if ((ci.trackEnergySum > 0.f) && (ci.sigmaE < std::numeric_limits<float>::epsilon()))
+            anySigmaUnsafe = true;
     }
 
-    const bool useSpatialIndex((nClusters >= 192u) && !anySigmaUnsafe);
+    const unsigned int maxParentInnerAllowed(maxDInner + m_nGenericDistanceLayers);
+    for (size_t k = 0; k < nClusters; ++k)
+    {
+        const ClusterMergeInfo &ci(m_infos[k]);
+        const uint8_t sigmaSafe(((ci.trackEnergySum > 0.f) && (ci.sigmaE < std::numeric_limits<float>::epsilon())) ? 0u : 1u);
+        const float maxDE(ComputeMaxDaughterEnergy(ci.trackEnergySum, ci.hadronicEnergy,
+            ci.sigmaE, ci.chi0Sq, m_maxTrackClusterChi, m_maxTrackClusterDChi2));
+
+        uint8_t isActive(1u);
+        if ((minTracklessHadEnergy >= 0.f) && (0u != sigmaSafe) && (maxDE < minTracklessHadEnergy))
+        {
+            isActive = 0u;
+        }
+        else if ((ci.outerLayer < minDInner) || (ci.innerLayer > maxParentInnerAllowed))
+        {
+            isActive = 0u;
+        }
+        else if ((maxDInner < m_minClusterInnerLayer) && (ci.innerLayer < m_minClusterInnerLayer))
+        {
+            isActive = 0u;
+        }
+        else if (((static_cast<int>(ci.outerLayer) - static_cast<int>(minDInner)) < m_minLayerSpan) ||
+                 ((static_cast<int>(maxDOuter) - static_cast<int>(ci.innerLayer)) < m_minLayerSpan))
+        {
+            isActive = 0u;
+        }
+
+        m_parentFilters[k] = ParentLayerFilter{ci.innerLayer, ci.outerLayer, 0u, maxDE, isActive, 0u, sigmaSafe};
+    }
+
+    const bool useSpatialIndex((nClusters >= 32u) && !anySigmaUnsafe);
     if (useSpatialIndex)
     {
         float rMinGlobal(std::numeric_limits<float>::max());
         for (size_t k = 0; k < nClusters; ++k)
         {
+            if ((0u == m_parentFilters[k].active) && m_infos[k].hasTracks)
+                continue;
+
             this->EnsureParentGeom(m_infos[k], true);
             if (m_infos[k].minHitR < rMinGlobal)
                 rMinGlobal = m_infos[k].minHitR;
@@ -504,21 +762,25 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         for (size_t k = 0; k < nClusters; ++k)
         {
             ClusterMergeInfo &ci(m_infos[k]);
-            if ((rMinGlobal > (2.f * ci.maxRho)) && (ci.minMarginR > 1.f))
+            if (ci.geomValid)
             {
-                const float uPad(1.04f * (ci.maxRho / rMinGlobal) + 5.e-4f);
-                ci.uMinX = ci.nMinX - uPad; ci.uMaxX = ci.nMaxX + uPad;
-                ci.uMinY = ci.nMinY - uPad; ci.uMaxY = ci.nMaxY + uPad;
-                ci.uMinZ = ci.nMinZ - uPad; ci.uMaxZ = ci.nMaxZ + uPad;
+                if ((rMinGlobal > (2.f * ci.maxRho)) && (ci.minMarginR > 1.f))
+                {
+                    const float uPad(1.12f * (ci.maxRho / rMinGlobal) + 1.5e-3f);
+                    ci.uMinX = ci.nMinX - uPad; ci.uMaxX = ci.nMaxX + uPad;
+                    ci.uMinY = ci.nMinY - uPad; ci.uMaxY = ci.nMaxY + uPad;
+                    ci.uMinZ = ci.nMinZ - uPad; ci.uMaxZ = ci.nMaxZ + uPad;
+                }
+                else
+                {
+                    ci.uMinX = -2.f; ci.uMaxX = 2.f;
+                    ci.uMinY = -2.f; ci.uMaxY = 2.f;
+                    ci.uMinZ = -2.f; ci.uMaxZ = 2.f;
+                }
+                ci.sweptValid = true;
             }
-            else
-            {
-                ci.uMinX = -2.f; ci.uMaxX = 2.f;
-                ci.uMinY = -2.f; ci.uMaxY = 2.f;
-                ci.uMinZ = -2.f; ci.uMaxZ = 2.f;
-            }
-            ci.sweptValid = true;
-            m_spatialIndex.InsertCluster(k, ci);
+            if (0u != m_parentFilters[k].active)
+                m_spatialIndex.InsertCluster(k, ci);
         }
     }
 
@@ -527,8 +789,16 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         ClusterMergeInfo &dInfo(m_infos[static_cast<size_t>(i)]);
         const Cluster *const pDaughterCluster(dInfo.pCluster);
 
-        if ((NULL == pDaughterCluster) || dInfo.hasTracks || !dInfo.canMerge)
+        if ((NULL == pDaughterCluster) || dInfo.hasTracks || (2u == dInfo.canMergeState))
             continue;
+
+        if ((0u == dInfo.canMergeState) && !this->EnsureCanMerge(dInfo))
+        {
+            m_parentFilters[static_cast<size_t>(i)].active = 0u;
+            if (useSpatialIndex)
+                m_spatialIndex.RemoveCluster(static_cast<size_t>(i));
+            continue;
+        }
 
         const unsigned int daughterInnerLayer(dInfo.innerLayer);
         const unsigned int daughterOuterLayer(dInfo.outerLayer);
@@ -549,54 +819,25 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         auto buildDaughterHead = [&]() -> bool
         {
             headBuilt = true;
-            m_daughterHeadPositions.clear();
-            m_daughterHeadPositions.reserve(pDaughterCluster->GetNCaloHits());
+            const size_t capNeed(static_cast<size_t>(pDaughterCluster->GetNCaloHits()) + 16u);
+            m_daughterHeadX.clear();
+            m_daughterHeadY.clear();
+            m_daughterHeadZ.clear();
+            m_daughterHeadX.reserve(capNeed);
+            m_daughterHeadY.reserve(capNeed);
+            m_daughterHeadZ.reserve(capNeed);
             m_daughterSlotOffsets.resize(nExamSlots + 1u);
 
             float headSumX(0.f), headSumY(0.f), headSumZ(0.f);
             float hMinX(std::numeric_limits<float>::max()), hMinY(hMinX), hMinZ(hMinX);
             float hMaxX(-hMinX), hMaxY(-hMinX), hMaxZ(-hMinX);
-            float huMinX(2.f), huMinY(2.f), huMinZ(2.f);
-            float huMaxX(-2.f), huMaxY(-2.f), huMaxZ(-2.f);
-            bool uAllFallback(false);
             unsigned int filledSlot(0u);
-
-            auto recordHeadPos = [&](const CartesianVector &pos)
-            {
-                m_daughterHeadPositions.push_back(pos);
-                const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
-                headSumX += px; headSumY += py; headSumZ += pz;
-                if (px < hMinX) hMinX = px;
-                if (px > hMaxX) hMaxX = px;
-                if (py < hMinY) hMinY = py;
-                if (py > hMaxY) hMaxY = py;
-                if (pz < hMinZ) hMinZ = pz;
-                if (pz > hMaxZ) hMaxZ = pz;
-
-                if (useSpatialIndex && !uAllFallback)
-                {
-                    const float rSq(px * px + py * py + pz * pz);
-                    if (rSq > 1.e-6f)
-                    {
-                        const float invR(1.f / std::sqrt(rSq));
-                        const float nx(px * invR), ny(py * invR), nz(pz * invR);
-                        if (nx < huMinX) huMinX = nx;
-                        if (nx > huMaxX) huMaxX = nx;
-                        if (ny < huMinY) huMinY = ny;
-                        if (ny > huMaxY) huMaxY = ny;
-                        if (nz < huMinZ) huMinZ = nz;
-                        if (nz > huMaxZ) huMaxZ = nz;
-                    }
-                    else
-                    {
-                        uAllFallback = true;
-                    }
-                }
-            };
 
             if (dInfo.geomValid)
             {
-                const ParentHit *const dHits(m_parentHitPool.data() + dInfo.hitPoolOffset);
+                const float *const dPx(m_pPosX.data() + dInfo.hitPoolOffset);
+                const float *const dPy(m_pPosY.data() + dInfo.hitPoolOffset);
+                const float *const dPz(m_pPosZ.data() + dInfo.hitPoolOffset);
                 const uint32_t *const dOffsets(m_parentLayerOffsetsPool.data() + dInfo.layerOffsetBase);
                 const unsigned int lBegin(std::max(minExamLayer, daughterInnerLayer));
                 const unsigned int lEnd(std::min(maxExamLayer, daughterOuterLayer));
@@ -609,10 +850,22 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
                     const unsigned int slot(layerD - minExamLayer);
                     while (filledSlot <= slot)
-                        m_daughterSlotOffsets[filledSlot++] = static_cast<uint32_t>(m_daughterHeadPositions.size());
+                        m_daughterSlotOffsets[filledSlot++] = static_cast<uint32_t>(m_daughterHeadX.size());
 
                     for (uint32_t hi = hb; hi < he; ++hi)
-                        recordHeadPos(dHits[hi].pos);
+                    {
+                        const float px(dPx[hi]), py(dPy[hi]), pz(dPz[hi]);
+                        m_daughterHeadX.push_back(px);
+                        m_daughterHeadY.push_back(py);
+                        m_daughterHeadZ.push_back(pz);
+                        headSumX += px; headSumY += py; headSumZ += pz;
+                        if (px < hMinX) hMinX = px;
+                        if (px > hMaxX) hMaxX = px;
+                        if (py < hMinY) hMinY = py;
+                        if (py > hMaxY) hMaxY = py;
+                        if (pz < hMinZ) hMinZ = pz;
+                        if (pz > hMaxZ) hMaxZ = pz;
+                    }
                 }
             }
             else
@@ -628,30 +881,106 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
                     {
                         const unsigned int slot(layerD - minExamLayer);
                         while (filledSlot <= slot)
-                            m_daughterSlotOffsets[filledSlot++] = static_cast<uint32_t>(m_daughterHeadPositions.size());
+                            m_daughterSlotOffsets[filledSlot++] = static_cast<uint32_t>(m_daughterHeadX.size());
 
                         for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
-                            recordHeadPos((*hIter)->GetPositionVector());
+                        {
+                            const CartesianVector &pos((*hIter)->GetPositionVector());
+                            const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
+                            m_daughterHeadX.push_back(px);
+                            m_daughterHeadY.push_back(py);
+                            m_daughterHeadZ.push_back(pz);
+                            headSumX += px; headSumY += py; headSumZ += pz;
+                            if (px < hMinX) hMinX = px;
+                            if (px > hMaxX) hMaxX = px;
+                            if (py < hMinY) hMinY = py;
+                            if (py > hMaxY) hMaxY = py;
+                            if (pz < hMinZ) hMinZ = pz;
+                            if (pz > hMaxZ) hMaxZ = pz;
+                        }
                     }
                 }
             }
 
+            const unsigned int nHeadHits(static_cast<unsigned int>(m_daughterHeadX.size()));
             while (filledSlot <= nExamSlots)
-                m_daughterSlotOffsets[filledSlot++] = static_cast<uint32_t>(m_daughterHeadPositions.size());
+                m_daughterSlotOffsets[filledSlot++] = nHeadHits;
 
-            const unsigned int nHeadHits(static_cast<unsigned int>(m_daughterHeadPositions.size()));
             if (0u == nHeadHits)
                 return false;
+
+            const float hx0(m_daughterHeadX[0]), hy0(m_daughterHeadY[0]), hz0(m_daughterHeadZ[0]);
+            for (unsigned int pad = 0u; pad < 8u; ++pad)
+            {
+                m_daughterHeadX.push_back(hx0);
+                m_daughterHeadY.push_back(hy0);
+                m_daughterHeadZ.push_back(hz0);
+            }
 
             dHeadMinX = hMinX; dHeadMaxX = hMaxX;
             dHeadMinY = hMinY; dHeadMaxY = hMaxY;
             dHeadMinZ = hMinZ; dHeadMaxZ = hMaxZ;
 
+            const float invN(1.f / static_cast<float>(nHeadHits));
+            const float hcx(headSumX * invN), hcy(headSumY * invN), hcz(headSumZ * invN);
+            headCentre = CartesianVector(hcx, hcy, hcz);
+
+            const float *const dhx(m_daughterHeadX.data());
+            const float *const dhy(m_daughterHeadY.data());
+            const float *const dhz(m_daughterHeadZ.data());
+
+            const __m256 vHcx(_mm256_set1_ps(hcx));
+            const __m256 vHcy(_mm256_set1_ps(hcy));
+            const __m256 vHcz(_mm256_set1_ps(hcz));
+            __m256 vMaxHeadD2(_mm256_setzero_ps());
+
+            bool uAllFallback(false);
+            __m256 vHuMinX(_mm256_set1_ps(2.f)), vHuMaxX(_mm256_set1_ps(-2.f));
+            __m256 vHuMinY(_mm256_set1_ps(2.f)), vHuMaxY(_mm256_set1_ps(-2.f));
+            __m256 vHuMinZ(_mm256_set1_ps(2.f)), vHuMaxZ(_mm256_set1_ps(-2.f));
+            const __m256 vOne(_mm256_set1_ps(1.f));
+            const __m256 v1e6(_mm256_set1_ps(1.e-6f));
+
+            for (unsigned int hi = 0u; hi < nHeadHits; hi += 8u)
+            {
+                const __m256 px(_mm256_loadu_ps(dhx + hi));
+                const __m256 py(_mm256_loadu_ps(dhy + hi));
+                const __m256 pz(_mm256_loadu_ps(dhz + hi));
+
+                const __m256 dx(_mm256_sub_ps(vHcx, px));
+                const __m256 dy(_mm256_sub_ps(vHcy, py));
+                const __m256 dz(_mm256_sub_ps(vHcz, pz));
+                const __m256 d2(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz)));
+                vMaxHeadD2 = _mm256_max_ps(vMaxHeadD2, d2);
+
+                if (useSpatialIndex && !uAllFallback)
+                {
+                    const __m256 rSq(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, px), _mm256_mul_ps(py, py)), _mm256_mul_ps(pz, pz)));
+                    if (0xFF != _mm256_movemask_ps(_mm256_cmp_ps(rSq, v1e6, _CMP_GT_OQ)))
+                    {
+                        uAllFallback = true;
+                    }
+                    else
+                    {
+                        const __m256 invR(_mm256_div_ps(vOne, _mm256_sqrt_ps(rSq)));
+                        const __m256 nx(_mm256_mul_ps(px, invR));
+                        const __m256 ny(_mm256_mul_ps(py, invR));
+                        const __m256 nz(_mm256_mul_ps(pz, invR));
+                        vHuMinX = _mm256_min_ps(vHuMinX, nx);
+                        vHuMaxX = _mm256_max_ps(vHuMaxX, nx);
+                        vHuMinY = _mm256_min_ps(vHuMinY, ny);
+                        vHuMaxY = _mm256_max_ps(vHuMaxY, ny);
+                        vHuMinZ = _mm256_min_ps(vHuMinZ, nz);
+                        vHuMaxZ = _mm256_max_ps(vHuMaxZ, nz);
+                    }
+                }
+            }
+
             if (useSpatialIndex && !uAllFallback)
             {
-                dUMinX = huMinX; dUMaxX = huMaxX;
-                dUMinY = huMinY; dUMaxY = huMaxY;
-                dUMinZ = huMinZ; dUMaxZ = huMaxZ;
+                dUMinX = HorizontalMin256(vHuMinX); dUMaxX = HorizontalMax256(vHuMaxX);
+                dUMinY = HorizontalMin256(vHuMinY); dUMaxY = HorizontalMax256(vHuMaxY);
+                dUMinZ = HorizontalMin256(vHuMinZ); dUMaxZ = HorizontalMax256(vHuMaxZ);
             }
             else
             {
@@ -660,16 +989,7 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
                 dUMinZ = -2.f; dUMaxZ = 2.f;
             }
 
-            const float invN(1.f / static_cast<float>(nHeadHits));
-            headCentre = CartesianVector(headSumX * invN, headSumY * invN, headSumZ * invN);
-            float maxHeadDist2(0.f);
-            for (unsigned int hi = 0u; hi < nHeadHits; ++hi)
-            {
-                const float d2(headCentre.GetDistanceSquared(m_daughterHeadPositions[hi]));
-                if (d2 > maxHeadDist2)
-                    maxHeadDist2 = d2;
-            }
-            headRadius = std::sqrt(maxHeadDist2);
+            headRadius = std::sqrt(HorizontalMax256(vMaxHeadD2));
             return true;
         };
 
@@ -679,8 +999,11 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
         auto evalCandidateParent = [&](const size_t j) -> StatusCode
         {
-            const ParentLayerFilter &pf(m_parentFilters[j]);
+            ParentLayerFilter &pf(m_parentFilters[j]);
             if ((0u == pf.active) || (i == static_cast<int>(j)))
+                return STATUS_CODE_SUCCESS;
+
+            if (daughterHadronicEnergy > pf.maxDaughterE)
                 return STATUS_CODE_SUCCESS;
 
             const unsigned int parentInnerLayer(pf.innerLayer);
@@ -704,6 +1027,9 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             }
 
             ClusterMergeInfo &pInfo(m_infos[j]);
+            if (2u == pInfo.canMergeState)
+                return STATUS_CODE_SUCCESS;
+
             if (useSpatialIndex && headBuilt && pInfo.sweptValid)
             {
                 if ((dUMaxX < pInfo.uMinX) || (dUMinX > pInfo.uMaxX) ||
@@ -719,15 +1045,22 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
             if (pInfo.trackEnergySum > 0.f)
             {
-                const float sigmaE(hadronicEnergyResolution * pInfo.trackEnergySum / std::sqrt(pInfo.trackEnergySum));
-                if (sigmaE < std::numeric_limits<float>::epsilon())
+                if (pInfo.sigmaE < std::numeric_limits<float>::epsilon())
+                {
+                    if ((0u == pInfo.canMergeState) && !this->EnsureCanMerge(pInfo))
+                    {
+                        pf.active = 0u;
+                        if (useSpatialIndex)
+                            m_spatialIndex.RemoveCluster(j);
+                        return STATUS_CODE_SUCCESS;
+                    }
                     return STATUS_CODE_FAILURE;
+                }
 
                 const float clusterEnergySum(daughterHadronicEnergy + parentHadronicEnergy);
-                const float chi((clusterEnergySum - pInfo.trackEnergySum) / sigmaE);
-                const float chi0((parentHadronicEnergy - pInfo.trackEnergySum) / sigmaE);
+                const float chi((clusterEnergySum - pInfo.trackEnergySum) / pInfo.sigmaE);
 
-                if ((chi > m_maxTrackClusterChi) || ((chi * chi - chi0 * chi0) > m_maxTrackClusterDChi2))
+                if ((chi > m_maxTrackClusterChi) || ((chi * chi - pInfo.chi0Sq) > m_maxTrackClusterDChi2))
                     return STATUS_CODE_SUCCESS;
             }
 
@@ -744,30 +1077,23 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
             const unsigned int actualStart(std::max(startLayer, parentInnerLayer));
             const unsigned int actualEnd(std::min(endLayer, parentOuterLayer));
-            const uint32_t *const pLayerOffsets(m_parentLayerOffsetsPool.data() + pInfo.layerOffsetBase);
             const ParentLayerBox *const pLayerBoxes(m_parentLayerBoxPool.data() + pInfo.layerBoxBase);
 
             float wMinX(std::numeric_limits<float>::max()), wMinY(wMinX), wMinZ(wMinX);
             float wMaxX(-wMinX), wMaxY(-wMinX), wMaxZ(-wMinX);
-            bool anyWinHits(false);
 
             for (unsigned int l = actualStart; l <= actualEnd; ++l)
             {
-                const unsigned int slot(l - parentInnerLayer);
-                if (pLayerOffsets[slot] == pLayerOffsets[slot + 1u])
-                    continue;
-
-                const ParentLayerBox &lb(pLayerBoxes[slot]);
+                const ParentLayerBox &lb(pLayerBoxes[l - parentInnerLayer]);
                 if (lb.minX < wMinX) wMinX = lb.minX;
                 if (lb.maxX > wMaxX) wMaxX = lb.maxX;
                 if (lb.minY < wMinY) wMinY = lb.minY;
                 if (lb.maxY > wMaxY) wMaxY = lb.maxY;
                 if (lb.minZ < wMinZ) wMinZ = lb.minZ;
                 if (lb.maxZ > wMaxZ) wMaxZ = lb.maxZ;
-                anyWinHits = true;
             }
 
-            if (!anyWinHits)
+            if (wMinX > wMaxX)
                 return STATUS_CODE_SUCCESS;
 
             if (pInfo.minDirNormSq > 1.e-12f)
@@ -795,21 +1121,11 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             if (pInfo.dir0.GetCrossProduct(dWin).GetMagnitudeSquared() > (perpAllow * perpAllow))
                 return STATUS_CODE_SUCCESS;
 
-            if (!pInfo.showerStartValid)
-            {
-                pInfo.showerStartLayer = pParentCluster->GetShowerStartLayer(this->GetPandora());
-                pInfo.showerStartValid = true;
-                m_parentFilters[j].showerStartLayer = pInfo.showerStartLayer;
-                m_parentFilters[j].showerStartValid = 1u;
-            }
-
-            if ((static_cast<int>(daughterInnerLayer) - static_cast<int>(pInfo.showerStartLayer)) < m_minShowerLayerSpan)
-                return STATUS_CODE_SUCCESS;
-
             float genericDistance(std::numeric_limits<float>::max());
             if (STATUS_CODE_SUCCESS != this->GetGenericDistanceBetweenClusters(pInfo, headCentre, headRadius,
                 dHeadMinX, dHeadMinY, dHeadMinZ, dHeadMaxX, dHeadMaxY, dHeadMaxZ, minExamLayer, maxExamLayer,
-                m_daughterHeadPositions.data(), m_daughterSlotOffsets.data(), startLayer, endLayer, minGenericDistance, genericDistance))
+                m_daughterHeadX.data(), m_daughterHeadY.data(), m_daughterHeadZ.data(), m_daughterSlotOffsets.data(),
+                startLayer, endLayer, minGenericDistance, genericDistance))
             {
                 return STATUS_CODE_SUCCESS;
             }
@@ -817,6 +1133,28 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             if ((genericDistance < minGenericDistance) ||
                 ((genericDistance == minGenericDistance) && (parentHadronicEnergy > bestParentHadronicEnergy)))
             {
+                if (0u == pInfo.canMergeState)
+                {
+                    if (!this->EnsureCanMerge(pInfo))
+                    {
+                        pf.active = 0u;
+                        if (useSpatialIndex)
+                            m_spatialIndex.RemoveCluster(j);
+                        return STATUS_CODE_SUCCESS;
+                    }
+                }
+
+                if (!pInfo.showerStartValid)
+                {
+                    pInfo.showerStartLayer = pParentCluster->GetShowerStartLayer(this->GetPandora());
+                    pInfo.showerStartValid = true;
+                    pf.showerStartLayer = pInfo.showerStartLayer;
+                    pf.showerStartValid = 1u;
+                }
+
+                if ((static_cast<int>(daughterInnerLayer) - static_cast<int>(pInfo.showerStartLayer)) < m_minShowerLayerSpan)
+                    return STATUS_CODE_SUCCESS;
+
                 minGenericDistance = genericDistance;
                 bestParentIdx = static_cast<int>(j);
                 bestParentHadronicEnergy = parentHadronicEnergy;
@@ -827,53 +1165,67 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
 
         if (useSpatialIndex)
         {
+            const std::size_t lSlot(static_cast<std::size_t>(SpatialBitsetIndex::ClampLayer(static_cast<int>(startLayer))));
+            const uint16_t wLo(m_spatialIndex.m_layerWordLo[lSlot]);
+            const uint16_t wHi(m_spatialIndex.m_layerWordHi[lSlot]);
+            if (wLo > wHi)
+                continue;
+
             if (!buildDaughterHead())
                 continue;
 
             const std::size_t nWords(m_spatialIndex.m_nWords);
-            const int lSlot(SpatialBitsetIndex::ClampLayer(static_cast<int>(startLayer)));
             const int xLo(SpatialBitsetIndex::SlabUnit(dUMinX)), xHi(SpatialBitsetIndex::SlabUnit(dUMaxX));
             const int yLo(SpatialBitsetIndex::SlabUnit(dUMinY)), yHi(SpatialBitsetIndex::SlabUnit(dUMaxY));
             const int zLo(SpatialBitsetIndex::SlabUnit(dUMinZ)), zHi(SpatialBitsetIndex::SlabUnit(dUMaxZ));
 
-            const uint64_t *const lRow(&m_spatialIndex.m_layerSlabs[static_cast<std::size_t>(lSlot) * nWords]);
+            const uint64_t *const lRow(&m_spatialIndex.m_layerSlabs[lSlot * nWords]);
             const uint64_t *const xSlabs(m_spatialIndex.m_xSlabs.data());
             const uint64_t *const ySlabs(m_spatialIndex.m_ySlabs.data());
             const uint64_t *const zSlabs(m_spatialIndex.m_zSlabs.data());
 
-            for (std::size_t w = 0u; w < nWords; ++w)
+            for (std::size_t w = static_cast<std::size_t>(wLo); w <= static_cast<std::size_t>(wHi); w += 4u)
             {
-                uint64_t m(lRow[w]);
-                if (0ULL == m)
+                __m256i vM(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(lRow + w)));
+                if (_mm256_testz_si256(vM, vM))
                     continue;
 
-                uint64_t mx(xSlabs[static_cast<std::size_t>(xLo) * nWords + w]);
+                __m256i vMx(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xSlabs + static_cast<std::size_t>(xLo) * nWords + w)));
                 for (int s = xLo + 1; s <= xHi; ++s)
-                    mx |= xSlabs[static_cast<std::size_t>(s) * nWords + w];
-                m &= mx;
-                if (0ULL == m)
+                    vMx = _mm256_or_si256(vMx, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xSlabs + static_cast<std::size_t>(s) * nWords + w)));
+                vM = _mm256_and_si256(vM, vMx);
+                if (_mm256_testz_si256(vM, vM))
                     continue;
 
-                uint64_t my(ySlabs[static_cast<std::size_t>(yLo) * nWords + w]);
+                __m256i vMy(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(ySlabs + static_cast<std::size_t>(yLo) * nWords + w)));
                 for (int s = yLo + 1; s <= yHi; ++s)
-                    my |= ySlabs[static_cast<std::size_t>(s) * nWords + w];
-                m &= my;
-                if (0ULL == m)
+                    vMy = _mm256_or_si256(vMy, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ySlabs + static_cast<std::size_t>(s) * nWords + w)));
+                vM = _mm256_and_si256(vM, vMy);
+                if (_mm256_testz_si256(vM, vM))
                     continue;
 
-                uint64_t mz(zSlabs[static_cast<std::size_t>(zLo) * nWords + w]);
+                __m256i vMz(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(zSlabs + static_cast<std::size_t>(zLo) * nWords + w)));
                 for (int s = zLo + 1; s <= zHi; ++s)
-                    mz |= zSlabs[static_cast<std::size_t>(s) * nWords + w];
-                m &= mz;
+                    vMz = _mm256_or_si256(vMz, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(zSlabs + static_cast<std::size_t>(s) * nWords + w)));
+                vM = _mm256_and_si256(vM, vMz);
+                if (_mm256_testz_si256(vM, vM))
+                    continue;
 
-                while (0ULL != m)
+                alignas(32) uint64_t mWords[4];
+                _mm256_store_si256(reinterpret_cast<__m256i *>(mWords), vM);
+                for (std::size_t sub = 0u; sub < 4u; ++sub)
                 {
-                    const int bit(__builtin_ctzll(m));
-                    m &= (m - 1ULL);
-                    const std::size_t j((w << 6u) + static_cast<std::size_t>(bit));
-                    const StatusCode sc(evalCandidateParent(j));
-                    if (STATUS_CODE_FAILURE == sc)
-                        return STATUS_CODE_FAILURE;
+                    uint64_t m(mWords[sub]);
+                    const std::size_t baseIdx((w + sub) << 6u);
+                    while (0ULL != m)
+                    {
+                        const int bit(__builtin_ctzll(m));
+                        m &= (m - 1ULL);
+                        const std::size_t j(baseIdx + static_cast<std::size_t>(bit));
+                        const StatusCode sc(evalCandidateParent(j));
+                        if (STATUS_CODE_FAILURE == sc)
+                            return STATUS_CODE_FAILURE;
+                    }
                 }
             }
         }
@@ -902,7 +1254,7 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         if (innerLayerSeparation > m_maxInnerLayerSeparation)
             continue;
 
-        if (this->IsClusterFragment(bestPInfo, dInfo))
+        if (this->IsClusterFragment(bestPInfo, dInfo, cachedBField, bFieldValid))
         {
             const float mergedUMinX(std::min(bestPInfo.uMinX, dInfo.uMinX));
             const float mergedUMaxX(std::max(bestPInfo.uMaxX, dInfo.uMaxX));
@@ -918,8 +1270,8 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             if (useSpatialIndex)
                 m_spatialIndex.RemoveCluster(static_cast<size_t>(i));
 
-            bestPInfo = ClusterMergeInfo(pBestParentCluster);
-            bestPInfo.canMerge = ClusterHelper::CanMergeCluster(this->GetPandora(), pBestParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms);
+            // Lazily defer post-merge CanMergeCluster (PassPhotonId / PerformLinearFit) until bestPInfo beats minGenericDistance
+            bestPInfo = ClusterMergeInfo(pBestParentCluster, hadronicEnergyResolution, 0u);
             if (hadBothSwept)
             {
                 bestPInfo.uMinX = mergedUMinX; bestPInfo.uMaxX = mergedUMaxX;
@@ -929,19 +1281,21 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             }
 
             uint8_t sigmaSafe(1u);
-            if (bestPInfo.trackEnergySum > 0.f)
-            {
-                const float sigmaE(hadronicEnergyResolution * bestPInfo.trackEnergySum / std::sqrt(bestPInfo.trackEnergySum));
-                if (sigmaE < std::numeric_limits<float>::epsilon())
-                    sigmaSafe = 0u;
-            }
+            if ((bestPInfo.trackEnergySum > 0.f) && (bestPInfo.sigmaE < std::numeric_limits<float>::epsilon()))
+                sigmaSafe = 0u;
+
+            const float bestMaxDE(ComputeMaxDaughterEnergy(bestPInfo.trackEnergySum, bestPInfo.hadronicEnergy,
+                bestPInfo.sigmaE, bestPInfo.chi0Sq, m_maxTrackClusterChi, m_maxTrackClusterDChi2));
+            uint8_t bestIsActive(1u);
+            if ((minTracklessHadEnergy >= 0.f) && (0u != sigmaSafe) && (bestMaxDE < minTracklessHadEnergy))
+                bestIsActive = 0u;
+
             m_parentFilters[static_cast<size_t>(bestParentIdx)] = ParentLayerFilter{
-                bestPInfo.innerLayer, bestPInfo.outerLayer, 0u,
-                static_cast<uint8_t>(bestPInfo.canMerge ? 1u : 0u), 0u, sigmaSafe};
+                bestPInfo.innerLayer, bestPInfo.outerLayer, 0u, bestMaxDE, bestIsActive, 0u, sigmaSafe};
 
             if (useSpatialIndex)
             {
-                if (!bestPInfo.canMerge)
+                if (0u == bestIsActive)
                 {
                     m_spatialIndex.RemoveCluster(static_cast<size_t>(bestParentIdx));
                 }
@@ -960,6 +1314,15 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         }
     }
 
+    // Flush deferred CanMergeCluster (PassPhotonId cache) on final merged clusters so downstream algorithms
+    // see identical Cluster mutable cache state even if AddTrackAssociation later modifies track lists
+    for (size_t k = 0; k < nClusters; ++k)
+    {
+        ClusterMergeInfo &ci(m_infos[k]);
+        if ((NULL != ci.pCluster) && (0u == ci.canMergeState))
+            (void)ClusterHelper::CanMergeCluster(this->GetPandora(), ci.pCluster, m_canMergeMinMipFraction, m_canMergeMaxRms);
+    }
+
     return STATUS_CODE_SUCCESS;
 }
 
@@ -970,7 +1333,8 @@ StatusCode ProximityBasedMergingAlgorithm::GetGenericDistanceBetweenClusters(con
     const float dHeadMinX, const float dHeadMinY, const float dHeadMinZ,
     const float dHeadMaxX, const float dHeadMaxY, const float dHeadMaxZ,
     const unsigned int minExamLayer, const unsigned int maxExamLayer,
-    const CartesianVector *const daughterHeadPositions, const uint32_t *const daughterSlotOffsets,
+    const float *const daughterHeadX, const float *const daughterHeadY, const float *const daughterHeadZ,
+    const uint32_t *const daughterSlotOffsets,
     const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const
 {
     const unsigned int parentInner(pInfo.innerLayer);
@@ -991,9 +1355,22 @@ StatusCode ProximityBasedMergingAlgorithm::GetGenericDistanceBetweenClusters(con
     const bool hasInvMinDirNorm(pInfo.minDirNormSq > 1.e-12f);
     const float invMinDirNormSq(hasInvMinDirNorm ? (1.f / pInfo.minDirNormSq) : 0.f);
 
-    const ParentHit *const pHits(m_parentHitPool.data() + pInfo.hitPoolOffset);
+    const float *const pPosX(m_pPosX.data() + pInfo.hitPoolOffset);
+    const float *const pPosY(m_pPosY.data() + pInfo.hitPoolOffset);
+    const float *const pPosZ(m_pPosZ.data() + pInfo.hitPoolOffset);
+    const float *const pDirX(m_pDirX.data() + pInfo.hitPoolOffset);
+    const float *const pDirY(m_pDirY.data() + pInfo.hitPoolOffset);
+    const float *const pDirZ(m_pDirZ.data() + pInfo.hitPoolOffset);
     const uint32_t *const pLayerOffsets(m_parentLayerOffsetsPool.data() + pInfo.layerOffsetBase);
     const ParentLayerBox *const pLayerBoxes(m_parentLayerBoxPool.data() + pInfo.layerBoxBase);
+
+    const __m256 vSignMask(_mm256_set1_ps(-0.f));
+    const __m256 vHeadCx(_mm256_set1_ps(headCentre.GetX()));
+    const __m256 vHeadCy(_mm256_set1_ps(headCentre.GetY()));
+    const __m256 vHeadCz(_mm256_set1_ps(headCentre.GetZ()));
+    const __m256 vMaxHeadPar(_mm256_set1_ps(maxHeadParallel));
+    const __m256 vMaxPar(_mm256_set1_ps(m_maxParallelDistance));
+    __m256 vMinDistSqBound(_mm256_set1_ps(minDistanceSqBound));
 
     for (unsigned int iLayer = actualStart; iLayer <= actualEnd; ++iLayer)
     {
@@ -1023,44 +1400,121 @@ StatusCode ProximityBasedMergingAlgorithm::GetGenericDistanceBetweenClusters(con
                 continue;
         }
 
-        for (uint32_t pi = pBegin; pi < pEnd; ++pi)
+        uint32_t pBase(pBegin);
+        uint32_t pRem(pEnd - pBegin);
+        while (pRem > 0u)
         {
-            const CartesianVector &positionP(pHits[pi].pos);
-            const CartesianVector &directionP(pHits[pi].dir);
+            const uint32_t pStep((pRem >= 8u) ? 8u : pRem);
+            const uint32_t pLaneMask((8u == pStep) ? 0xFFu : ((1u << pStep) - 1u));
 
-            const CartesianVector headDiff(positionP - headCentre);
-            if (std::fabs(directionP.GetDotProduct(headDiff)) > maxHeadParallel)
-                continue;
+            const __m256 pxP(_mm256_loadu_ps(pPosX + pBase));
+            const __m256 pyP(_mm256_loadu_ps(pPosY + pBase));
+            const __m256 pzP(_mm256_loadu_ps(pPosZ + pBase));
+            const __m256 uxP(_mm256_loadu_ps(pDirX + pBase));
+            const __m256 uyP(_mm256_loadu_ps(pDirY + pBase));
+            const __m256 uzP(_mm256_loadu_ps(pDirZ + pBase));
 
-            const float maxHeadPerp(activePerpCap + headRadiusScaled);
-            if (directionP.GetCrossProduct(headDiff).GetMagnitudeSquared() > (maxHeadPerp * maxHeadPerp))
-                continue;
+            const __m256 hdx(_mm256_sub_ps(pxP, vHeadCx));
+            const __m256 hdy(_mm256_sub_ps(pyP, vHeadCy));
+            const __m256 hdz(_mm256_sub_ps(pzP, vHeadCz));
 
-            for (uint32_t di = dBegin; di < dEnd; ++di)
+            const __m256 hDot(_mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(uxP, hdx), _mm256_mul_ps(uyP, hdy)),
+                _mm256_mul_ps(uzP, hdz)));
+            const __m256 hAbsDot(_mm256_andnot_ps(vSignMask, hDot));
+
+            const __m256 hcx(_mm256_sub_ps(_mm256_mul_ps(uyP, hdz), _mm256_mul_ps(hdy, uzP)));
+            const __m256 hcy(_mm256_sub_ps(_mm256_mul_ps(uzP, hdx), _mm256_mul_ps(hdz, uxP)));
+            const __m256 hcz(_mm256_sub_ps(_mm256_mul_ps(uxP, hdy), _mm256_mul_ps(hdx, uyP)));
+            const __m256 hCrossSq(_mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(hcx, hcx), _mm256_mul_ps(hcy, hcy)),
+                _mm256_mul_ps(hcz, hcz)));
+
+            const float maxHeadPerpInit(activePerpCap + headRadiusScaled);
+            const __m256 vMaxHeadPerpSq(_mm256_set1_ps(maxHeadPerpInit * maxHeadPerpInit));
+
+            const __m256 mHead(_mm256_and_ps(
+                _mm256_cmp_ps(hAbsDot, vMaxHeadPar, _CMP_LE_OQ),
+                _mm256_cmp_ps(hCrossSq, vMaxHeadPerpSq, _CMP_LE_OQ)));
+
+            unsigned int maskP(static_cast<unsigned int>(_mm256_movemask_ps(mHead)) & pLaneMask);
+            while (0u != maskP)
             {
-                const CartesianVector positionDifference(positionP - daughterHeadPositions[di]);
-                const float parallelDistance(std::fabs(directionP.GetDotProduct(positionDifference)));
+                const int laneP(__builtin_ctz(maskP));
+                maskP &= (maskP - 1u);
+                const uint32_t pi(pBase + static_cast<uint32_t>(laneP));
 
-                if (!(parallelDistance < m_maxParallelDistance))
-                    continue;
+                const __m256 vPx(_mm256_set1_ps(pPosX[pi]));
+                const __m256 vPy(_mm256_set1_ps(pPosY[pi]));
+                const __m256 vPz(_mm256_set1_ps(pPosZ[pi]));
+                const __m256 vUx(_mm256_set1_ps(pDirX[pi]));
+                const __m256 vUy(_mm256_set1_ps(pDirY[pi]));
+                const __m256 vUz(_mm256_set1_ps(pDirZ[pi]));
 
-                const float perpDist2(directionP.GetCrossProduct(positionDifference).GetMagnitudeSquared());
-                if (perpDist2 > minDistanceSqBound)
-                    continue;
-
-                const float perpendicularDistance(std::sqrt(perpDist2));
-                if (perpendicularDistance < minDistance)
+                uint32_t dBase(dBegin);
+                uint32_t dRem(dEnd - dBegin);
+                while (dRem > 0u)
                 {
-                    distanceFound = true;
-                    minDistance = perpendicularDistance;
-                    if (perpendicularDistance < activePerpCap)
+                    const uint32_t dStep((dRem >= 8u) ? 8u : dRem);
+                    const uint32_t dLaneMask((8u == dStep) ? 0xFFu : ((1u << dStep) - 1u));
+
+                    const __m256 dhx(_mm256_loadu_ps(daughterHeadX + dBase));
+                    const __m256 dhy(_mm256_loadu_ps(daughterHeadY + dBase));
+                    const __m256 dhz(_mm256_loadu_ps(daughterHeadZ + dBase));
+
+                    const __m256 dx(_mm256_sub_ps(vPx, dhx));
+                    const __m256 dy(_mm256_sub_ps(vPy, dhy));
+                    const __m256 dz(_mm256_sub_ps(vPz, dhz));
+
+                    const __m256 dot(_mm256_add_ps(
+                        _mm256_add_ps(_mm256_mul_ps(vUx, dx), _mm256_mul_ps(vUy, dy)),
+                        _mm256_mul_ps(vUz, dz)));
+                    const __m256 absDot(_mm256_andnot_ps(vSignMask, dot));
+                    const __m256 mPar(_mm256_cmp_ps(absDot, vMaxPar, _CMP_LT_OQ));
+
+                    const __m256 cx(_mm256_sub_ps(_mm256_mul_ps(vUy, dz), _mm256_mul_ps(dy, vUz)));
+                    const __m256 cy(_mm256_sub_ps(_mm256_mul_ps(vUz, dx), _mm256_mul_ps(dz, vUx)));
+                    const __m256 cz(_mm256_sub_ps(_mm256_mul_ps(vUx, dy), _mm256_mul_ps(dx, vUy)));
+                    const __m256 perpSq(_mm256_add_ps(
+                        _mm256_add_ps(_mm256_mul_ps(cx, cx), _mm256_mul_ps(cy, cy)),
+                        _mm256_mul_ps(cz, cz)));
+
+                    const __m256 mPerp(_mm256_cmp_ps(perpSq, vMinDistSqBound, _CMP_LE_OQ));
+                    unsigned int maskD(static_cast<unsigned int>(_mm256_movemask_ps(_mm256_and_ps(mPar, mPerp))) & dLaneMask);
+
+                    if (0u != maskD)
                     {
-                        activePerpCap = perpendicularDistance;
-                        const float b(perpendicularDistance * 1.0001f + 1e-4f);
-                        minDistanceSqBound = b * b;
+                        const __m256 perpVec(_mm256_sqrt_ps(perpSq));
+                        alignas(32) float perpArr[8];
+                        _mm256_store_ps(perpArr, perpVec);
+                        do
+                        {
+                            const int laneD(__builtin_ctz(maskD));
+                            maskD &= (maskD - 1u);
+                            const float perpendicularDistance(perpArr[laneD]);
+                            if (perpendicularDistance < minDistance)
+                            {
+                                distanceFound = true;
+                                minDistance = perpendicularDistance;
+                                if (perpendicularDistance < activePerpCap)
+                                {
+                                    activePerpCap = perpendicularDistance;
+                                    const float b(perpendicularDistance * 1.0001f + 1e-4f);
+                                    minDistanceSqBound = b * b;
+                                    vMinDistSqBound = _mm256_set1_ps(minDistanceSqBound);
+                                }
+                            }
+                        }
+                        while (0u != maskD);
                     }
+
+                    dBase += dStep;
+                    dRem -= dStep;
                 }
             }
+
+            pBase += pStep;
+            pRem -= pStep;
         }
     }
 
@@ -1091,41 +1545,54 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
     if ((0u == pParentCluster->GetNCaloHits()) || !(m_closeHitThreshold > 0.f))
         return ((0.f - m_minCloseHitFraction) > std::numeric_limits<float>::epsilon());
 
-    m_daughterScratchPos.clear();
-    m_daughterScratchPos.reserve(nTotalDaughterHits);
-
     float dMinX(std::numeric_limits<float>::max()), dMinY(dMinX), dMinZ(dMinX);
     float dMaxX(-dMinX), dMaxY(-dMinX), dMaxZ(-dMinX);
+    const float *dxPtr(nullptr);
+    const float *dyPtr(nullptr);
+    const float *dzPtr(nullptr);
+    size_t nD(0u);
 
     if (dInfo.geomValid)
     {
         const uint32_t *const dOffsets(m_parentLayerOffsetsPool.data() + dInfo.layerOffsetBase);
+        const ParentLayerBox *const dBoxes(m_parentLayerBoxPool.data() + dInfo.layerBoxBase);
         const unsigned int dSlots((dInfo.outerLayer >= dInfo.innerLayer) ? (dInfo.outerLayer - dInfo.innerLayer + 1u) : 0u);
-        const uint32_t nPoolD((dSlots > 0u) ? dOffsets[dSlots] : 0u);
-        const ParentHit *const dHits(m_parentHitPool.data() + dInfo.hitPoolOffset);
-        for (uint32_t hi = 0u; hi < nPoolD; ++hi)
+        nD = (dSlots > 0u) ? static_cast<size_t>(dOffsets[dSlots]) : 0u;
+        dxPtr = m_pPosX.data() + dInfo.hitPoolOffset;
+        dyPtr = m_pPosY.data() + dInfo.hitPoolOffset;
+        dzPtr = m_pPosZ.data() + dInfo.hitPoolOffset;
+        for (unsigned int s = 0u; s < dSlots; ++s)
         {
-            const CartesianVector &pos(dHits[hi].pos);
-            m_daughterScratchPos.push_back(pos);
-            const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
-            if (px < dMinX) dMinX = px;
-            if (px > dMaxX) dMaxX = px;
-            if (py < dMinY) dMinY = py;
-            if (py > dMaxY) dMaxY = py;
-            if (pz < dMinZ) dMinZ = pz;
-            if (pz > dMaxZ) dMaxZ = pz;
+            if (dOffsets[s] == dOffsets[s + 1u])
+                continue;
+            const ParentLayerBox &lb(dBoxes[s]);
+            if (lb.minX < dMinX) dMinX = lb.minX;
+            if (lb.maxX > dMaxX) dMaxX = lb.maxX;
+            if (lb.minY < dMinY) dMinY = lb.minY;
+            if (lb.maxY > dMaxY) dMaxY = lb.maxY;
+            if (lb.minZ < dMinZ) dMinZ = lb.minZ;
+            if (lb.maxZ > dMaxZ) dMaxZ = lb.maxZ;
         }
     }
     else
     {
+        m_daughterScratchX.clear();
+        m_daughterScratchY.clear();
+        m_daughterScratchZ.clear();
+        m_daughterScratchX.reserve(nTotalDaughterHits);
+        m_daughterScratchY.reserve(nTotalDaughterHits);
+        m_daughterScratchZ.reserve(nTotalDaughterHits);
+
         const OrderedCaloHitList &ohlD(pDaughterCluster->GetOrderedCaloHitList());
         for (OrderedCaloHitList::const_iterator lIter = ohlD.begin(), lIterEnd = ohlD.end(); lIter != lIterEnd; ++lIter)
         {
             for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
             {
                 const CartesianVector &pos((*hIter)->GetPositionVector());
-                m_daughterScratchPos.push_back(pos);
                 const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
+                m_daughterScratchX.push_back(px);
+                m_daughterScratchY.push_back(py);
+                m_daughterScratchZ.push_back(pz);
                 if (px < dMinX) dMinX = px;
                 if (px > dMaxX) dMaxX = px;
                 if (py < dMinY) dMinY = py;
@@ -1134,9 +1601,12 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
                 if (pz > dMaxZ) dMaxZ = pz;
             }
         }
+        nD = m_daughterScratchX.size();
+        dxPtr = m_daughterScratchX.data();
+        dyPtr = m_daughterScratchY.data();
+        dzPtr = m_daughterScratchZ.data();
     }
 
-    const size_t nD(m_daughterScratchPos.size());
     if (0u == nD)
         return ((0.f - m_minCloseHitFraction) > std::numeric_limits<float>::epsilon());
 
@@ -1145,10 +1615,88 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
     dMinY -= pad; dMaxY += pad;
     dMinZ -= pad; dMaxZ += pad;
 
-    m_parentCloseScratchPos.clear();
+    const float distThresh2(m_closeHitThreshold * m_closeHitThreshold);
+    const __m256 vDistThresh2(_mm256_set1_ps(distThresh2));
+    const float invDenom(1.f / static_cast<float>(nTotalDaughterHits));
+    const float eps(std::numeric_limits<float>::epsilon());
+
+    if (bestPInfo.geomValid && (nD <= 16u))
+    {
+        const float *const pPx(m_pPosX.data() + bestPInfo.hitPoolOffset);
+        const float *const pPy(m_pPosY.data() + bestPInfo.hitPoolOffset);
+        const float *const pPz(m_pPosZ.data() + bestPInfo.hitPoolOffset);
+        const uint32_t *const pOffsets(m_parentLayerOffsetsPool.data() + bestPInfo.layerOffsetBase);
+        const ParentLayerBox *const pBoxes(m_parentLayerBoxPool.data() + bestPInfo.layerBoxBase);
+        const unsigned int pSlots((bestPInfo.outerLayer >= bestPInfo.innerLayer) ? (bestPInfo.outerLayer - bestPInfo.innerLayer + 1u) : 0u);
+
+        uint32_t unmatched((1u << nD) - 1u);
+        unsigned int nCloseHits(0u);
+
+        for (unsigned int s = 0u; s < pSlots; ++s)
+        {
+            const uint32_t hb(pOffsets[s]);
+            const uint32_t he(pOffsets[s + 1u]);
+            if (hb == he)
+                continue;
+
+            const ParentLayerBox &lb(pBoxes[s]);
+            if ((lb.maxX < dMinX) || (lb.minX > dMaxX) ||
+                (lb.maxY < dMinY) || (lb.minY > dMaxY) ||
+                (lb.maxZ < dMinZ) || (lb.minZ > dMaxZ))
+            {
+                continue;
+            }
+
+            uint32_t m(unmatched);
+            while (0u != m)
+            {
+                const int di(__builtin_ctz(m));
+                m &= (m - 1u);
+
+                const __m256 vDx(_mm256_set1_ps(dxPtr[di]));
+                const __m256 vDy(_mm256_set1_ps(dyPtr[di]));
+                const __m256 vDz(_mm256_set1_ps(dzPtr[di]));
+
+                uint32_t pj(hb);
+                while (pj < he)
+                {
+                    const uint32_t rem(he - pj);
+                    const uint32_t laneMask((rem >= 8u) ? 0xFFu : ((1u << rem) - 1u));
+
+                    const __m256 px(_mm256_loadu_ps(pPx + pj));
+                    const __m256 py(_mm256_loadu_ps(pPy + pj));
+                    const __m256 pz(_mm256_loadu_ps(pPz + pj));
+
+                    const __m256 rx(_mm256_sub_ps(vDx, px));
+                    const __m256 ry(_mm256_sub_ps(vDy, py));
+                    const __m256 rz(_mm256_sub_ps(vDz, pz));
+                    const __m256 d2(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(rx, rx), _mm256_mul_ps(ry, ry)), _mm256_mul_ps(rz, rz)));
+
+                    if (0u != (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_cmp_ps(d2, vDistThresh2, _CMP_LT_OQ))) & laneMask))
+                    {
+                        unmatched &= ~(1u << di);
+                        ++nCloseHits;
+                        if (((static_cast<float>(nCloseHits) * invDenom) - m_minCloseHitFraction) > eps)
+                            return true;
+                        break;
+                    }
+                    pj += 8u;
+                }
+            }
+        }
+
+        return (((static_cast<float>(nCloseHits) * invDenom) - m_minCloseHitFraction) > eps);
+    }
+
+    m_parentCloseScratchX.clear();
+    m_parentCloseScratchY.clear();
+    m_parentCloseScratchZ.clear();
+
     if (bestPInfo.geomValid)
     {
-        const ParentHit *const pHits(m_parentHitPool.data() + bestPInfo.hitPoolOffset);
+        const float *const pPx(m_pPosX.data() + bestPInfo.hitPoolOffset);
+        const float *const pPy(m_pPosY.data() + bestPInfo.hitPoolOffset);
+        const float *const pPz(m_pPosZ.data() + bestPInfo.hitPoolOffset);
         const uint32_t *const pOffsets(m_parentLayerOffsetsPool.data() + bestPInfo.layerOffsetBase);
         const ParentLayerBox *const pBoxes(m_parentLayerBoxPool.data() + bestPInfo.layerBoxBase);
         const unsigned int pSlots((bestPInfo.outerLayer >= bestPInfo.innerLayer) ? (bestPInfo.outerLayer - bestPInfo.innerLayer + 1u) : 0u);
@@ -1169,12 +1717,14 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
 
             for (uint32_t hi = hb; hi < he; ++hi)
             {
-                const CartesianVector &pos(pHits[hi].pos);
-                if ((pos.GetX() >= dMinX) && (pos.GetX() <= dMaxX) &&
-                    (pos.GetY() >= dMinY) && (pos.GetY() <= dMaxY) &&
-                    (pos.GetZ() >= dMinZ) && (pos.GetZ() <= dMaxZ))
+                const float px(pPx[hi]), py(pPy[hi]), pz(pPz[hi]);
+                if ((px >= dMinX) && (px <= dMaxX) &&
+                    (py >= dMinY) && (py <= dMaxY) &&
+                    (pz >= dMinZ) && (pz <= dMaxZ))
                 {
-                    m_parentCloseScratchPos.push_back(pos);
+                    m_parentCloseScratchX.push_back(px);
+                    m_parentCloseScratchY.push_back(py);
+                    m_parentCloseScratchZ.push_back(pz);
                 }
             }
         }
@@ -1187,25 +1737,33 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
             for (CaloHitList::const_iterator hIter = lIter->second->begin(), hIterEnd = lIter->second->end(); hIter != hIterEnd; ++hIter)
             {
                 const CartesianVector &pos((*hIter)->GetPositionVector());
-                if ((pos.GetX() >= dMinX) && (pos.GetX() <= dMaxX) &&
-                    (pos.GetY() >= dMinY) && (pos.GetY() <= dMaxY) &&
-                    (pos.GetZ() >= dMinZ) && (pos.GetZ() <= dMaxZ))
+                const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
+                if ((px >= dMinX) && (px <= dMaxX) &&
+                    (py >= dMinY) && (py <= dMaxY) &&
+                    (pz >= dMinZ) && (pz <= dMaxZ))
                 {
-                    m_parentCloseScratchPos.push_back(pos);
+                    m_parentCloseScratchX.push_back(px);
+                    m_parentCloseScratchY.push_back(py);
+                    m_parentCloseScratchZ.push_back(pz);
                 }
             }
         }
     }
 
-    const size_t nP(m_parentCloseScratchPos.size());
+    const size_t nP(m_parentCloseScratchX.size());
     if (0u == nP)
         return ((0.f - m_minCloseHitFraction) > std::numeric_limits<float>::epsilon());
 
-    const float distThresh2(m_closeHitThreshold * m_closeHitThreshold);
-    const float invDenom(1.f / static_cast<float>(nTotalDaughterHits));
-    const float eps(std::numeric_limits<float>::epsilon());
-    const CartesianVector *const dPtr(m_daughterScratchPos.data());
-    const CartesianVector *const pPtr(m_parentCloseScratchPos.data());
+    for (size_t padIdx = 0u; padIdx < 8u; ++padIdx)
+    {
+        m_parentCloseScratchX.push_back(1.e30f);
+        m_parentCloseScratchY.push_back(1.e30f);
+        m_parentCloseScratchZ.push_back(1.e30f);
+    }
+
+    const float *const pxPtr(m_parentCloseScratchX.data());
+    const float *const pyPtr(m_parentCloseScratchY.data());
+    const float *const pzPtr(m_parentCloseScratchZ.data());
 
     unsigned int nCloseHits(0u);
     for (size_t di = 0u; di < nD; ++di)
@@ -1214,16 +1772,33 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
         if (((static_cast<float>(maxPossibleClose) * invDenom) - m_minCloseHitFraction) <= eps)
             return false;
 
-        const CartesianVector &dPos(dPtr[di]);
-        for (size_t pi = 0u; pi < nP; ++pi)
+        const __m256 vDx(_mm256_set1_ps(dxPtr[di]));
+        const __m256 vDy(_mm256_set1_ps(dyPtr[di]));
+        const __m256 vDz(_mm256_set1_ps(dzPtr[di]));
+
+        size_t pi(0u);
+        while (pi < nP)
         {
-            if ((dPos - pPtr[pi]).GetMagnitudeSquared() < distThresh2)
+            const size_t rem(nP - pi);
+            const uint32_t laneMask((rem >= 8u) ? 0xFFu : ((1u << rem) - 1u));
+
+            const __m256 px(_mm256_loadu_ps(pxPtr + pi));
+            const __m256 py(_mm256_loadu_ps(pyPtr + pi));
+            const __m256 pz(_mm256_loadu_ps(pzPtr + pi));
+
+            const __m256 rx(_mm256_sub_ps(vDx, px));
+            const __m256 ry(_mm256_sub_ps(vDy, py));
+            const __m256 rz(_mm256_sub_ps(vDz, pz));
+            const __m256 d2(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(rx, rx), _mm256_mul_ps(ry, ry)), _mm256_mul_ps(rz, rz)));
+
+            if (0u != (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_cmp_ps(d2, vDistThresh2, _CMP_LT_OQ))) & laneMask))
             {
                 ++nCloseHits;
                 if (((static_cast<float>(nCloseHits) * invDenom) - m_minCloseHitFraction) > eps)
                     return true;
                 break;
             }
+            pi += 8u;
         }
     }
 
@@ -1232,7 +1807,115 @@ bool ProximityBasedMergingAlgorithm::HasSufficientCloseHits(const ClusterMergeIn
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool ProximityBasedMergingAlgorithm::IsClusterFragment(const ClusterMergeInfo &bestPInfo, const ClusterMergeInfo &dInfo) const
+bool ProximityBasedMergingAlgorithm::HasContactLayersFast(const ClusterMergeInfo &dInfo, const ClusterMergeInfo &bestPInfo) const
+{
+    const Cluster *const pDaughterCluster(dInfo.pCluster);
+    const Cluster *const pParentCluster(bestPInfo.pCluster);
+
+    if (!bestPInfo.geomValid)
+    {
+        float contactFraction(0.f);
+        unsigned int nContactLayers(0u);
+        const StatusCode sc(FragmentRemovalHelper::GetClusterContactDetails(pDaughterCluster, pParentCluster, m_clusterContactThreshold,
+            nContactLayers, contactFraction));
+        return ((STATUS_CODE_SUCCESS == sc) && ((contactFraction - m_minContactFraction) > std::numeric_limits<float>::epsilon()));
+    }
+
+    const unsigned int parentInner(bestPInfo.innerLayer);
+    const unsigned int startLayer(std::max(dInfo.innerLayer, parentInner));
+    const unsigned int endLayer(std::min(dInfo.outerLayer, bestPInfo.outerLayer));
+    if (startLayer > endLayer)
+        return false;
+
+    const float *const pPx(m_pPosX.data() + bestPInfo.hitPoolOffset);
+    const float *const pPy(m_pPosY.data() + bestPInfo.hitPoolOffset);
+    const float *const pPz(m_pPosZ.data() + bestPInfo.hitPoolOffset);
+    const uint32_t *const pOffsets(m_parentLayerOffsetsPool.data() + bestPInfo.layerOffsetBase);
+    const ParentLayerBox *const pBoxes(m_parentLayerBoxPool.data() + bestPInfo.layerBoxBase);
+
+    const OrderedCaloHitList &ohlD(pDaughterCluster->GetOrderedCaloHitList());
+    unsigned int nLayersCompared(0u), nLayersInContact(0u);
+    const float threshScale(1.5f * m_clusterContactThreshold);
+
+    for (OrderedCaloHitList::const_iterator iterI = ohlD.begin(), iterIEnd = ohlD.end(); iterI != iterIEnd; ++iterI)
+    {
+        const unsigned int iLayer(iterI->first);
+        if (iLayer < startLayer)
+            continue;
+        if (iLayer > endLayer)
+            break;
+
+        const unsigned int pSlot(iLayer - parentInner);
+        const uint32_t hb(pOffsets[pSlot]);
+        const uint32_t he(pOffsets[pSlot + 1u]);
+        if (hb == he)
+            continue;
+
+        ++nLayersCompared;
+        const ParentLayerBox &lb(pBoxes[pSlot]);
+
+        for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+        {
+            const CaloHit *const pHitI(*hitIterI);
+            const CartesianVector &posI(pHitI->GetPositionVector());
+            const float ix(posI.GetX()), iy(posI.GetY()), iz(posI.GetZ());
+            const float separationCut((1.5f * pHitI->GetCellLengthScale()) * m_clusterContactThreshold);
+            const float pad(separationCut * 1.0002f + 1.e-2f);
+
+            if (((ix + pad) < lb.minX) || ((ix - pad) > lb.maxX) ||
+                ((iy + pad) < lb.minY) || ((iy - pad) > lb.maxY) ||
+                ((iz + pad) < lb.minZ) || ((iz - pad) > lb.maxZ))
+            {
+                continue;
+            }
+
+            const __m256 vSepCutSq(_mm256_set1_ps(separationCut * separationCut));
+            const __m256 vIx(_mm256_set1_ps(ix));
+            const __m256 vIy(_mm256_set1_ps(iy));
+            const __m256 vIz(_mm256_set1_ps(iz));
+
+            bool isLayerDone(false);
+            uint32_t pj(hb);
+            while (pj < he)
+            {
+                const uint32_t rem(he - pj);
+                const uint32_t laneMask((rem >= 8u) ? 0xFFu : ((1u << rem) - 1u));
+
+                const __m256 jx(_mm256_loadu_ps(pPx + pj));
+                const __m256 jy(_mm256_loadu_ps(pPy + pj));
+                const __m256 jz(_mm256_loadu_ps(pPz + pj));
+
+                const __m256 dx(_mm256_sub_ps(vIx, jx));
+                const __m256 dy(_mm256_sub_ps(vIy, jy));
+                const __m256 dz(_mm256_sub_ps(vIz, jz));
+                const __m256 d2(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz)));
+
+                if (0u != (static_cast<unsigned int>(_mm256_movemask_ps(_mm256_cmp_ps(d2, vSepCutSq, _CMP_LT_OQ))) & laneMask))
+                {
+                    ++nLayersInContact;
+                    isLayerDone = true;
+                    break;
+                }
+                pj += 8u;
+            }
+
+            if (isLayerDone)
+                break;
+        }
+    }
+
+    if (0u == nLayersCompared)
+        return false;
+
+    const float contactFraction(static_cast<float>(nLayersInContact) / static_cast<float>(nLayersCompared));
+    (void)threshScale;
+    return ((contactFraction - m_minContactFraction) > std::numeric_limits<float>::epsilon());
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+bool ProximityBasedMergingAlgorithm::IsClusterFragment(const ClusterMergeInfo &bestPInfo, const ClusterMergeInfo &dInfo,
+    float &cachedBField, bool &bFieldValid) const
 {
     const Cluster *const pParentCluster(bestPInfo.pCluster);
     const Cluster *const pDaughterCluster(dInfo.pCluster);
@@ -1240,24 +1923,26 @@ bool ProximityBasedMergingAlgorithm::IsClusterFragment(const ClusterMergeInfo &b
     if (this->HasSufficientCloseHits(dInfo, bestPInfo))
         return true;
 
-    float contactFraction(0.);
-    unsigned int nContactLayers(0);
-
-    StatusCode statusCode = FragmentRemovalHelper::GetClusterContactDetails(pDaughterCluster, pParentCluster, m_clusterContactThreshold,
-        nContactLayers, contactFraction);
-
-    if ((STATUS_CODE_SUCCESS == statusCode) && ((contactFraction - m_minContactFraction) > std::numeric_limits<float>::epsilon()))
+    if (this->HasContactLayersFast(dInfo, bestPInfo))
         return true;
 
-    const unsigned int daughterInnerLayer(pDaughterCluster->GetInnerPseudoLayer());
-    const float daughterZCoordinate(pDaughterCluster->GetCentroid(daughterInnerLayer).GetZ());
     const TrackList &parentTrackList(pParentCluster->GetAssociatedTrackList());
-    const float bField(PandoraContentApi::GetPlugins(*this)->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f)));
+    if (parentTrackList.empty())
+        return false;
+
+    if (!bFieldValid)
+    {
+        cachedBField = PandoraContentApi::GetPlugins(*this)->GetBFieldPlugin()->GetBField(CartesianVector(0.f, 0.f, 0.f));
+        bFieldValid = true;
+    }
+
+    const unsigned int daughterInnerLayer(dInfo.innerLayer);
+    const float daughterZCoordinate(pDaughterCluster->GetCentroid(daughterInnerLayer).GetZ());
 
     for (TrackList::const_iterator trackIter = parentTrackList.begin(), trackIterEnd = parentTrackList.end(); trackIter != trackIterEnd; ++trackIter)
     {
         const Track *const pTrack(*trackIter);
-        const Helix helix(pTrack->GetTrackStateAtCalorimeter().GetPosition(), pTrack->GetTrackStateAtCalorimeter().GetMomentum(), pTrack->GetCharge(), bField);
+        const Helix helix(pTrack->GetTrackStateAtCalorimeter().GetPosition(), pTrack->GetTrackStateAtCalorimeter().GetMomentum(), pTrack->GetCharge(), cachedBField);
 
         const CartesianVector &momentum(helix.GetMomentum());
         const float deltaZ(std::fabs(helix.GetReferencePoint().GetZ() - daughterZCoordinate));

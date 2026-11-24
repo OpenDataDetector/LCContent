@@ -29,19 +29,6 @@ namespace lc_content
 
 namespace
 {
-    struct FastBrokenRelation
-    {
-        const Cluster      *m_pCluster;
-        ClusterFitResult    m_startFitResult;
-        ClusterFitResult    m_endFitResult;
-        unsigned int        m_innerLayer;
-        unsigned int        m_outerLayer;
-        CartesianVector     m_innerCentroid;
-        CartesianVector     m_outerCentroid;
-        bool                m_isInnerFine;
-        bool                m_isDefunct;
-    };
-
     inline bool GetFitResultsClosestApproachBrokenFast(const ClusterFitResult &lhs, const ClusterFitResult &rhs, float &closestApproach)
     {
         if (!lhs.IsFitSuccessful() || !rhs.IsFitSuccessful())
@@ -103,29 +90,47 @@ StatusCode BrokenTracksAlgorithm::Run()
         return STATUS_CODE_SUCCESS;
     }
 
-    ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
-    std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
+    const unsigned int minRequiredOccupiedLayers(std::max(m_minOccupiedLayersForStartFit, m_minOccupiedLayersForEndFit));
+
+    m_clusterVector.clear();
+    if (m_clusterVector.capacity() < pClusterList->size())
+        m_clusterVector.reserve(pClusterList->size());
+
+    for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
+    {
+        const Cluster *const pCluster(*iter);
+        const unsigned int nHits(pCluster->GetNCaloHits());
+        if (0u == nHits)
+            continue;
+        if ((nHits < m_minHitsInCluster) || (pCluster->GetOrderedCaloHitList().size() < minRequiredOccupiedLayers))
+        {
+            (void) pCluster->GetInnerLayerHitType();
+            continue;
+        }
+        m_clusterVector.push_back(pCluster);
+    }
+
+    if (m_clusterVector.size() < 2u)
+    {
+        if (1u == m_clusterVector.size())
+            (void) m_clusterVector[0]->GetInnerLayerHitType();
+        return STATUS_CODE_SUCCESS;
+    }
+
+    std::sort(m_clusterVector.begin(), m_clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
     const Pandora &pandora(this->GetPandora());
     const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
 
-    // Fit a straight line to start and end of all clusters in the current list
-    std::vector<FastBrokenRelation> relations;
-    relations.reserve(clusterVector.size());
-    const unsigned int minRequiredOccupiedLayers(std::max(m_minOccupiedLayersForStartFit, m_minOccupiedLayersForEndFit));
+    m_relations.clear();
+    if (m_relations.capacity() < m_clusterVector.size())
+        m_relations.reserve(m_clusterVector.size());
 
-    for (ClusterVector::const_iterator iter = clusterVector.begin(), iterEnd = clusterVector.end(); iter != iterEnd; ++iter)
+    for (ClusterVector::const_iterator iter = m_clusterVector.begin(), iterEnd = m_clusterVector.end(); iter != iterEnd; ++iter)
     {
         const Cluster *const pCluster = *iter;
 
         if (!ClusterHelper::CanMergeCluster(pandora, pCluster, m_canMergeMinMipFraction, m_maxFitRms))
-            continue;
-
-        if (pCluster->GetNCaloHits() < m_minHitsInCluster)
-            continue;
-
-        const unsigned int nOccupiedLayers(pCluster->GetOrderedCaloHitList().size());
-        if (nOccupiedLayers < minRequiredOccupiedLayers)
             continue;
 
         ClusterFitResult startFitResult;
@@ -152,85 +157,110 @@ StatusCode BrokenTracksAlgorithm::Run()
             (pGeometry->GetHitTypeGranularity(pCluster->GetInnerLayerHitType()) <= FINE),
             false
         };
-        relations.push_back(rel);
+        m_relations.push_back(rel);
     }
 
-    const std::size_t nRel(relations.size());
+    const std::size_t nRel(m_relations.size());
+    if (nRel < 2u)
+        return STATUS_CODE_SUCCESS;
 
-    // Loop over cluster combinations, comparing fit results to determine whether clusters should be merged
+    const float perpSlackFine(m_trackMergePerpCutFine * 1.0001f + 1.e-2f);
+    const float perpSlackFineSq(perpSlackFine * perpSlackFine);
+    const float perpSlackCoarse(m_trackMergePerpCutCoarse * 1.0001f + 1.e-2f);
+    const float perpSlackCoarseSq(perpSlackCoarse * perpSlackCoarse);
+
     for (int i = 0, iEnd = static_cast<int>(nRel); i < iEnd; ++i)
     {
         const std::size_t ui(static_cast<std::size_t>(i));
-        if (relations[ui].m_isDefunct)
+        if (m_relations[ui].m_isDefunct)
             continue;
 
-        const Cluster *const pParentCluster(relations[ui].m_pCluster);
-        const ClusterFitResult &parentClusterFitResult(relations[ui].m_endFitResult);
-        const unsigned int parentOuterLayer(relations[ui].m_outerLayer);
-        const CartesianVector &parentOuterCentroid(relations[ui].m_outerCentroid);
+        const Cluster *const pParentCluster(m_relations[ui].m_pCluster);
+        const ClusterFitResult &parentClusterFitResult(m_relations[ui].m_endFitResult);
+        const CartesianVector &parentDir(parentClusterFitResult.GetDirection());
+        const unsigned int parentOuterLayer(m_relations[ui].m_outerLayer);
+        const CartesianVector &parentOuterCentroid(m_relations[ui].m_outerCentroid);
+        const bool parentAllowsGap(m_shouldPerformGapCheck && (parentClusterFitResult.GetChi2() <= m_maxChi2ForGapCheck));
+        const unsigned int maxNoGapInnerLayer(parentOuterLayer + m_maxLayerDifference);
 
         int bestIdx(-1);
         float minDistanceProduct(std::numeric_limits<float>::max());
 
         const std::size_t jStart = static_cast<std::size_t>(std::upper_bound(
-            relations.begin() + static_cast<std::ptrdiff_t>(ui + 1U),
-            relations.end(),
+            m_relations.begin() + static_cast<std::ptrdiff_t>(ui + 1U),
+            m_relations.end(),
             parentOuterLayer,
             [](const unsigned int layerCut, const FastBrokenRelation &rel)
             {
                 return (layerCut < rel.m_innerLayer);
-            }) - relations.begin());
+            }) - m_relations.begin());
 
         for (std::size_t j = jStart; j < nRel; ++j)
         {
-            const FastBrokenRelation &relJ(relations[j]);
-            if (relJ.m_isDefunct)
+            const FastBrokenRelation &relJ(m_relations[j]);
+            const unsigned int daughterInnerLayer(relJ.m_innerLayer);
+
+            if (daughterInnerLayer > maxNoGapInnerLayer)
+            {
+                if (!parentAllowsGap)
+                    break;
+                if (relJ.m_isDefunct)
+                    continue;
+                if (relJ.m_startFitResult.GetChi2() > m_maxChi2ForGapCheck)
+                    continue;
+            }
+            else if (relJ.m_isDefunct)
+            {
                 continue;
+            }
 
             const Cluster *const pDaughterCluster(relJ.m_pCluster);
-            if (pParentCluster == pDaughterCluster)
-                continue;
-
-            const unsigned int daughterInnerLayer(relJ.m_innerLayer);
-            if (daughterInnerLayer <= parentOuterLayer)
+            if ((pParentCluster == pDaughterCluster) || (daughterInnerLayer <= parentOuterLayer))
                 continue;
 
             const ClusterFitResult &daughterClusterFitResult(relJ.m_startFitResult);
-            const float fitDirectionDotProduct(parentClusterFitResult.GetDirection().GetDotProduct(daughterClusterFitResult.GetDirection()));
+            const CartesianVector &daughterDir(daughterClusterFitResult.GetDirection());
+            const float fitDirectionDotProduct(parentDir.GetDotProduct(daughterDir));
 
             if (fitDirectionDotProduct < m_fitDirectionDotProductCut)
+                continue;
+
+            const bool isDaughterFineGranularity(relJ.m_isInnerFine);
+            const CartesianVector &daughterInnerCentroid(relJ.m_innerCentroid);
+            const CartesianVector centroidDifference(daughterInnerCentroid - parentOuterCentroid);
+            const float perpSlackSq(isDaughterFineGranularity ? perpSlackFineSq : perpSlackCoarseSq);
+
+            const CartesianVector parentCrossProduct(parentDir.GetCrossProduct(centroidDifference));
+            const float parentPerpSq(parentCrossProduct.GetMagnitudeSquared());
+            const CartesianVector daughterCrossProduct(daughterDir.GetCrossProduct(centroidDifference));
+            const float daughterPerpSq(daughterCrossProduct.GetMagnitudeSquared());
+
+            if ((parentPerpSq > perpSlackSq) && (daughterPerpSq > perpSlackSq))
                 continue;
 
             float fitResultsClosestApproach(std::numeric_limits<float>::max());
             if (!GetFitResultsClosestApproachBrokenFast(parentClusterFitResult, daughterClusterFitResult, fitResultsClosestApproach))
                 continue;
 
-            const bool isDaughterFineGranularity(relJ.m_isInnerFine);
             const float trackMergeCut(isDaughterFineGranularity ? m_trackMergeCutFine : m_trackMergeCutCoarse);
-
             if (fitResultsClosestApproach > trackMergeCut)
                 continue;
 
-            const CartesianVector &daughterInnerCentroid(relJ.m_innerCentroid);
-            const CartesianVector centroidDifference(daughterInnerCentroid - parentOuterCentroid);
             const float trackMergePerpCut(isDaughterFineGranularity ? m_trackMergePerpCutFine : m_trackMergePerpCutCoarse);
-
-            const CartesianVector parentCrossProduct(parentClusterFitResult.GetDirection().GetCrossProduct(centroidDifference));
-            const float parentPerpendicularDistance(parentCrossProduct.GetMagnitude());
-
-            const CartesianVector daughterCrossProduct(daughterClusterFitResult.GetDirection().GetCrossProduct(centroidDifference));
-            const float daughterPerpendicularDistance(daughterCrossProduct.GetMagnitude());
+            const float parentPerpendicularDistance(std::sqrt(parentPerpSq));
+            const float daughterPerpendicularDistance(std::sqrt(daughterPerpSq));
 
             if ((parentPerpendicularDistance > trackMergePerpCut) && (daughterPerpendicularDistance > trackMergePerpCut))
+                continue;
+
+            const float distanceProduct(parentPerpendicularDistance * daughterPerpendicularDistance);
+            if (!(distanceProduct < minDistanceProduct))
                 continue;
 
             const float centroidSeparation(centroidDifference.GetMagnitude());
             if ((daughterInnerLayer - parentOuterLayer > m_maxLayerDifference) || (centroidSeparation > m_maxCentroidDifference))
             {
-                if (!m_shouldPerformGapCheck)
-                    continue;
-
-                if (parentClusterFitResult.GetChi2() > m_maxChi2ForGapCheck || daughterClusterFitResult.GetChi2() > m_maxChi2ForGapCheck)
+                if (!parentAllowsGap || (daughterClusterFitResult.GetChi2() > m_maxChi2ForGapCheck))
                     continue;
 
                 if (!ClusterHelper::DoesFitCrossGapRegion(pandora, parentClusterFitResult, parentOuterCentroid, centroidSeparation) &&
@@ -240,18 +270,13 @@ StatusCode BrokenTracksAlgorithm::Run()
                 }
             }
 
-            const float distanceProduct(parentPerpendicularDistance * daughterPerpendicularDistance);
-
-            if (distanceProduct < minDistanceProduct)
-            {
-                bestIdx = static_cast<int>(j);
-                minDistanceProduct = distanceProduct;
-            }
+            bestIdx = static_cast<int>(j);
+            minDistanceProduct = distanceProduct;
         }
 
         if (bestIdx >= 0)
         {
-            FastBrokenRelation &bestRel(relations[static_cast<std::size_t>(bestIdx)]);
+            FastBrokenRelation &bestRel(m_relations[static_cast<std::size_t>(bestIdx)]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, bestRel.m_pCluster));
             bestRel.m_isDefunct = true;
 
@@ -260,9 +285,9 @@ StatusCode BrokenTracksAlgorithm::Run()
 
             if (endFitResult.IsFitSuccessful() && (endFitResult.GetRms() < m_maxFitRms))
             {
-                relations[ui].m_endFitResult = endFitResult;
-                relations[ui].m_outerLayer = pParentCluster->GetOuterPseudoLayer();
-                relations[ui].m_outerCentroid = pParentCluster->GetCentroid(relations[ui].m_outerLayer);
+                m_relations[ui].m_endFitResult = endFitResult;
+                m_relations[ui].m_outerLayer = pParentCluster->GetOuterPseudoLayer();
+                m_relations[ui].m_outerCentroid = pParentCluster->GetCentroid(m_relations[ui].m_outerLayer);
                 --i;
             }
         }

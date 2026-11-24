@@ -13,9 +13,7 @@
 #include "Objects/CartesianVector.h"
 
 #include "LCObjects/LCTrack.h"
-#include "LCUtility/KDTreeLinkerAlgoT.h"
 
-#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -66,20 +64,53 @@ private:
         }
     };
 
-    typedef KDTreeLinkerAlgo<uint32_t, 3> LayerClusterKDTree3D;
-    typedef KDTreeNodeInfoT<uint32_t, 3> LayerClusterKDNode3D;
+    struct CachedTrackState
+    {
+        pandora::CartesianVector    pos;
+        pandora::CartesianVector    dir;
+        float                       parAbsUx;
+        float                       parAbsUy;
+        float                       parAbsUz;
+        float                       qMinX;
+        float                       qMaxX;
+        float                       qMinY;
+        float                       qMaxY;
+        float                       qMinZ;
+        float                       qMaxZ;
+    };
+
+    struct TrackEntry
+    {
+        const pandora::Track   *pTrack;
+        uint32_t                stateOffset;
+        uint32_t                stateCount;
+    };
 
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
-    pandora::TrackVector                            m_trackVector;
-    std::vector<CandClusterInfo>                    m_candClusters;
-    std::vector<pandora::CartesianVector>           m_clusterHitPositions;
-    std::vector<LayerClusterKDNode3D>               m_allHitNodes;
-    LayerClusterKDTree3D                            m_hitTree;
-    std::vector<uint32_t>                           m_seenStamp;
-    std::vector<uint32_t>                           m_nearbyClusterIds;
-    LCTrackStates                                   m_singleStateVec;
+    pandora::TrackVector                    m_trackVector;
+    std::vector<TrackEntry>                 m_trackEntries;
+    std::vector<CachedTrackState>           m_cachedStates;
+    std::vector<CandClusterInfo>            m_candClusters;
+    std::vector<float>                      m_cMinX;
+    std::vector<float>                      m_cMinY;
+    std::vector<float>                      m_cMinZ;
+    std::vector<float>                      m_cMaxX;
+    std::vector<float>                      m_cMaxY;
+    std::vector<float>                      m_cMaxZ;
+    std::vector<float>                      m_hitX;
+    std::vector<float>                      m_hitY;
+    std::vector<float>                      m_hitZ;
+    std::vector<uint32_t>                   m_gridCellEpoch;
+    std::vector<int32_t>                    m_gridCellHead;
+    std::vector<int32_t>                    m_gridNext;
+    std::vector<uint32_t>                   m_gridCid;
+    uint32_t                                m_gridEpoch;
+    std::vector<uint32_t>                   m_seenStamp;
+    uint32_t                                m_seenEpoch;
+    std::vector<uint32_t>                   m_nearbyClusterIds;
+    LCTrackStates                           m_singleStateVec;
 
     float           m_lowEnergyCut;                     ///< Energy cut (GeV). Algorithm prefers to associate tracks to high-energy clusters
     float           m_maxTrackClusterDistance;          ///< Max distance between track and cluster to allow association

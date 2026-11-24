@@ -24,6 +24,60 @@ using namespace pandora;
 namespace lc_content
 {
 
+namespace
+{
+    // Exact equivalent to !(ClusterHelper::GetDistanceToClosestHit(pClusterI, pClusterJ) > maxApproach),
+    // exiting on the very first witness hit pair within maxApproach (testing inner-vs-outer layers first).
+    inline bool HasHitPairWithinApproach(const Cluster *const pDaughter, const Cluster *const pParent, const float maxApproach)
+    {
+        const OrderedCaloHitList &ohlD(pDaughter->GetOrderedCaloHitList());
+        const OrderedCaloHitList &ohlP(pParent->GetOrderedCaloHitList());
+        if (ohlD.empty() || ohlP.empty())
+            return !(std::numeric_limits<float>::max() > maxApproach);
+
+        const float slack(maxApproach * 1.0001f + 1.e-2f);
+        const float slackSq(slack * slack);
+
+        // Quick witness check: daughter inner layer vs parent outer layer (almost always hits immediately!)
+        const CaloHitList &dFirst(*ohlD.begin()->second);
+        const CaloHitList &pLast(*ohlP.rbegin()->second);
+        for (CaloHitList::const_iterator itD = dFirst.begin(), itDEnd = dFirst.end(); itD != itDEnd; ++itD)
+        {
+            const CartesianVector &posD((*itD)->GetPositionVector());
+            for (CaloHitList::const_iterator itP = pLast.begin(), itPEnd = pLast.end(); itP != itPEnd; ++itP)
+            {
+                const float d2(posD.GetDistanceSquared((*itP)->GetPositionVector()));
+                if ((d2 <= slackSq) && !(std::sqrt(d2) > maxApproach))
+                    return true;
+            }
+        }
+
+        // Full scan over remaining pairs if witness was not in inner/outer boundary layers
+        for (OrderedCaloHitList::const_iterator iterI = ohlD.begin(), iterIEnd = ohlD.end(); iterI != iterIEnd; ++iterI)
+        {
+            const bool isFirstD(iterI == ohlD.begin());
+            for (CaloHitList::const_iterator hitIterI = iterI->second->begin(), hitIterIEnd = iterI->second->end(); hitIterI != hitIterIEnd; ++hitIterI)
+            {
+                const CartesianVector &posI((*hitIterI)->GetPositionVector());
+                for (OrderedCaloHitList::const_reverse_iterator iterJ = ohlP.rbegin(), iterJEnd = ohlP.rend(); iterJ != iterJEnd; ++iterJ)
+                {
+                    if (isFirstD && (iterJ == ohlP.rbegin()))
+                        continue;
+
+                    for (CaloHitList::const_iterator hitIterJ = iterJ->second->begin(), hitIterJEnd = iterJ->second->end(); hitIterJ != hitIterJEnd; ++hitIterJ)
+                    {
+                        const float d2(posI.GetDistanceSquared((*hitIterJ)->GetPositionVector()));
+                        if ((d2 <= slackSq) && !(std::sqrt(d2) > maxApproach))
+                            return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+} // namespace
+
 ShowerMipMerging3Algorithm::ShowerMipMerging3Algorithm() :
     m_canMergeMinMipFraction(0.7f),
     m_canMergeMaxRms(5.f),
@@ -48,44 +102,45 @@ StatusCode ShowerMipMerging3Algorithm::Run()
     if (pClusterList->size() < 2u)
         return STATUS_CODE_SUCCESS;
 
-    ClusterVector clusterVector(pClusterList->begin(), pClusterList->end());
-    std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
+    m_clusterVector.assign(pClusterList->begin(), pClusterList->end());
+    std::sort(m_clusterVector.begin(), m_clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    const size_t nClusters(clusterVector.size());
-    std::vector<std::pair<CartesianVector, float> > spheres(nClusters, std::make_pair(CartesianVector(0.f, 0.f, 0.f), 0.f));
-    std::vector<uint8_t> sphereValid(nClusters, 0u);
-    std::vector<unsigned int> innerLayers(nClusters, 0u);
-    std::vector<unsigned int> outerLayers(nClusters, 0u);
-    std::vector<unsigned int> nHitsVec(nClusters, 0u);
+    const size_t nClusters(m_clusterVector.size());
+    if (m_spheres.size() < nClusters)
+        m_spheres.resize(nClusters, std::make_pair(CartesianVector(0.f, 0.f, 0.f), 0.f));
+    m_sphereValid.assign(nClusters, 0u);
+    m_innerLayers.assign(nClusters, 0u);
+    m_outerLayers.assign(nClusters, 0u);
+    m_nHitsVec.resize(nClusters);
 
     for (size_t k = 0; k < nClusters; ++k)
     {
-        const Cluster *const pClu(clusterVector[k]);
-        nHitsVec[k] = pClu->GetNCaloHits();
-        if (nHitsVec[k] > 0u)
+        const Cluster *const pClu(m_clusterVector[k]);
+        m_nHitsVec[k] = pClu->GetNCaloHits();
+        if (m_nHitsVec[k] > 0u)
         {
-            innerLayers[k] = pClu->GetInnerPseudoLayer();
-            outerLayers[k] = pClu->GetOuterPseudoLayer();
+            m_innerLayers[k] = pClu->GetInnerPseudoLayer();
+            m_outerLayers[k] = pClu->GetOuterPseudoLayer();
         }
     }
 
     auto ensureSphere = [&](const size_t idx) -> const std::pair<CartesianVector, float> &
     {
-        if (!sphereValid[idx])
+        if (!m_sphereValid[idx])
         {
             float radius(0.f);
-            const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(clusterVector[idx], radius));
-            spheres[idx] = std::make_pair(centre, radius);
-            sphereValid[idx] = 1u;
+            const CartesianVector centre(ClusterHelper::GetClusterBoundingSphere(m_clusterVector[idx], radius));
+            m_spheres[idx] = std::make_pair(centre, radius);
+            m_sphereValid[idx] = 1u;
         }
-        return spheres[idx];
+        return m_spheres[idx];
     };
 
     for (size_t i = 0; i < nClusters; ++i)
     {
-        const Cluster *const pDaughterCluster(clusterVector[i]);
+        const Cluster *const pDaughterCluster(m_clusterVector[i]);
 
-        if ((NULL == pDaughterCluster) || (nHitsVec[i] < m_minCaloHitsInDaughter))
+        if ((NULL == pDaughterCluster) || (m_nHitsVec[i] < m_minCaloHitsInDaughter))
             continue;
 
         if (pDaughterCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInDaughter)
@@ -103,7 +158,7 @@ StatusCode ShowerMipMerging3Algorithm::Run()
 
         const CartesianVector &fitIntercept(daughterClusterFitResult.GetIntercept());
         const CartesianVector &fitDirection(daughterClusterFitResult.GetDirection());
-        const unsigned int daughterInnerLayer(innerLayers[i]);
+        const unsigned int daughterInnerLayer(m_innerLayers[i]);
 
         int bestParentIdx(-1);
         float bestParentClusterEnergy(0.f);
@@ -111,12 +166,12 @@ StatusCode ShowerMipMerging3Algorithm::Run()
 
         for (size_t j = 0; j < nClusters; ++j)
         {
-            const Cluster *const pParentCluster(clusterVector[j]);
+            const Cluster *const pParentCluster(m_clusterVector[j]);
 
-            if ((NULL == pParentCluster) || (i == j) || (nHitsVec[j] < m_minCaloHitsInParent))
+            if ((NULL == pParentCluster) || (i == j) || (m_nHitsVec[j] < m_minCaloHitsInParent))
                 continue;
 
-            const unsigned int parentOuterLayer(outerLayers[j]);
+            const unsigned int parentOuterLayer(m_outerLayers[j]);
             if (daughterInnerLayer < parentOuterLayer)
                 continue;
 
@@ -134,33 +189,35 @@ StatusCode ShowerMipMerging3Algorithm::Run()
             if (daughterSphere.first.GetDistanceSquared(parentSphere.first) > (maxAppDist * maxAppDist))
                 continue;
 
-            const float clusterApproach(ClusterHelper::GetDistanceToClosestHit(pDaughterCluster, pParentCluster));
-            if (clusterApproach > m_maxClusterApproach)
-                continue;
-
+            // Evaluate cheap 5-layer fitDistanceToClosestHit BEFORE O(H_D * H_P) clusterApproach!
             const unsigned int fitProjectionInnerLayer((parentOuterLayer > m_nFitProjectionLayers) ? (parentOuterLayer - m_nFitProjectionLayers) : 0u);
             const float fitDistanceToClosestHit(ClusterHelper::GetDistanceToClosestHit(daughterClusterFitResult, pParentCluster, fitProjectionInnerLayer, parentOuterLayer));
 
-            const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
+            if (fitDistanceToClosestHit > minFitDistanceToClosestHit)
+                continue;
 
-            if ((fitDistanceToClosestHit < minFitDistanceToClosestHit) ||
-                ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && (parentClusterEnergy > bestParentClusterEnergy)))
-            {
-                minFitDistanceToClosestHit = fitDistanceToClosestHit;
-                bestParentIdx = static_cast<int>(j);
-                bestParentClusterEnergy = parentClusterEnergy;
-            }
+            const float parentClusterEnergy(pParentCluster->GetHadronicEnergy());
+            if ((fitDistanceToClosestHit == minFitDistanceToClosestHit) && !(parentClusterEnergy > bestParentClusterEnergy))
+                continue;
+
+            if (!HasHitPairWithinApproach(pDaughterCluster, pParentCluster, m_maxClusterApproach))
+                continue;
+
+            minFitDistanceToClosestHit = fitDistanceToClosestHit;
+            bestParentIdx = static_cast<int>(j);
+            bestParentClusterEnergy = parentClusterEnergy;
         }
 
         if (bestParentIdx >= 0)
         {
-            const Cluster *const pBestParentCluster(clusterVector[bestParentIdx]);
+            const size_t bp(static_cast<size_t>(bestParentIdx));
+            const Cluster *const pBestParentCluster(m_clusterVector[bp]);
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
-            clusterVector[i] = NULL;
-            sphereValid[bestParentIdx] = 0u;
-            nHitsVec[bestParentIdx] = pBestParentCluster->GetNCaloHits();
-            innerLayers[bestParentIdx] = pBestParentCluster->GetInnerPseudoLayer();
-            outerLayers[bestParentIdx] = pBestParentCluster->GetOuterPseudoLayer();
+            m_clusterVector[i] = NULL;
+            m_sphereValid[bp] = 0u;
+            m_nHitsVec[bp] = pBestParentCluster->GetNCaloHits();
+            m_innerLayers[bp] = pBestParentCluster->GetInnerPseudoLayer();
+            m_outerLayers[bp] = pBestParentCluster->GetOuterPseudoLayer();
         }
     }
 

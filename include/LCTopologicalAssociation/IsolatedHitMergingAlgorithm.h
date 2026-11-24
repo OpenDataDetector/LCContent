@@ -40,6 +40,7 @@ private:
         float                       maxY;
         float                       maxZ;
         pandora::CartesianVector    initialDir;
+        float                       initialDirMagSq;
         uint32_t                    centroidOffset;
         uint32_t                    centroidCount;
         unsigned int                nCaloHits;
@@ -55,6 +56,7 @@ private:
             maxY(0.f),
             maxZ(0.f),
             initialDir(0.f, 0.f, 0.f),
+            initialDirMagSq(0.f),
             centroidOffset(0u),
             centroidCount(0u),
             nCaloHits(0u),
@@ -84,6 +86,7 @@ private:
     std::vector<HostClusterRecord>          m_hostInfos;
     std::vector<pandora::CartesianVector>   m_centroidsPool;
     std::vector<std::vector<uint32_t> >     m_gridCells;
+    std::vector<uint32_t>                   m_touchedGridCells;
 
     bool                    m_shouldUseCurrentClusterList;  ///< Whether to use clusters from the current list in the algorithm
     pandora::StringVector   m_additionalClusterListNames;   ///< Additional cluster lists from which to consider clusters

@@ -42,7 +42,11 @@ namespace
     {
         enum { N_SLABS = 64 };
 
-        std::vector<int>        m_cid;
+        int                     m_nInit;
+        std::size_t             m_nWords;
+        bool                    m_useGrid;
+        float                   m_pad;
+        std::vector<uint64_t>   m_validBits;
         std::vector<float>      m_minX;
         std::vector<float>      m_maxX;
         std::vector<float>      m_minY;
@@ -57,15 +61,15 @@ namespace
         std::vector<float>      m_dirY;
         std::vector<float>      m_dirZ;
         std::vector<uint8_t>    m_dirUnit;
-        std::size_t             m_nWords;
-        bool                    m_useGrid;
         std::vector<uint64_t>   m_xSlabs;
         std::vector<uint64_t>   m_ySlabs;
         std::vector<uint64_t>   m_zSlabs;
 
         ParentSoATable() :
+            m_nInit(0),
             m_nWords(0U),
-            m_useGrid(false)
+            m_useGrid(false),
+            m_pad(0.f)
         {
         }
 
@@ -81,79 +85,45 @@ namespace
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
-        void Rebuild(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
-            const std::vector<FastClusterGeom> &geoms, const float singleAxisCut)
+        inline void SetEntryInternal(const int q, const FastClusterGeom &g)
         {
-            m_cid.clear();
-            m_minX.clear();
-            m_maxX.clear();
-            m_minY.clear();
-            m_maxY.clear();
-            m_minZ.clear();
-            m_maxZ.clear();
-            m_cx.clear();
-            m_cy.clear();
-            m_cz.clear();
-            m_rad.clear();
-            m_dirX.clear();
-            m_dirY.clear();
-            m_dirZ.clear();
-            m_dirUnit.clear();
-
-            for (int q = 0; q < nInit; ++q)
+            const std::size_t uq(static_cast<std::size_t>(q));
+            m_minX[uq] = g.m_minX;
+            m_maxX[uq] = g.m_maxX;
+            m_minY[uq] = g.m_minY;
+            m_maxY[uq] = g.m_maxY;
+            m_minZ[uq] = g.m_minZ;
+            m_maxZ[uq] = g.m_maxZ;
+            m_cx[uq] = g.m_sphereCentre.GetX();
+            m_cy[uq] = g.m_sphereCentre.GetY();
+            m_cz[uq] = g.m_sphereCentre.GetZ();
+            m_rad[uq] = g.m_sphereRadius;
+            if (g.m_nHits > 0U)
             {
-                if (!alive[q] || !isValidParent[q])
-                    continue;
-
-                const FastClusterGeom &g(geoms[q]);
-                m_cid.push_back(q);
-                m_minX.push_back(g.m_minX);
-                m_maxX.push_back(g.m_maxX);
-                m_minY.push_back(g.m_minY);
-                m_maxY.push_back(g.m_maxY);
-                m_minZ.push_back(g.m_minZ);
-                m_maxZ.push_back(g.m_maxZ);
-                m_cx.push_back(g.m_sphereCentre.GetX());
-                m_cy.push_back(g.m_sphereCentre.GetY());
-                m_cz.push_back(g.m_sphereCentre.GetZ());
-                m_rad.push_back(g.m_sphereRadius);
-                if (g.m_nHits > 0U)
-                {
-                    const CartesianVector &pDir(g.GetInitialDirection());
-                    const float magSq(g.m_initialDirMagSq);
-                    m_dirX.push_back(pDir.GetX());
-                    m_dirY.push_back(pDir.GetY());
-                    m_dirZ.push_back(pDir.GetZ());
-                    m_dirUnit.push_back(((magSq > 0.9998f) && (magSq < 1.0002f)) ? 1U : 0U);
-                }
-                else
-                {
-                    m_dirX.push_back(0.f);
-                    m_dirY.push_back(0.f);
-                    m_dirZ.push_back(0.f);
-                    m_dirUnit.push_back(0U);
-                }
+                const CartesianVector &pDir(g.GetInitialDirection());
+                const float magSq(g.m_initialDirMagSq);
+                m_dirX[uq] = pDir.GetX();
+                m_dirY[uq] = pDir.GetY();
+                m_dirZ[uq] = pDir.GetZ();
+                m_dirUnit[uq] = ((magSq > 0.9998f) && (magSq < 1.0002f)) ? 1U : 0U;
+            }
+            else
+            {
+                m_dirX[uq] = 0.f;
+                m_dirY[uq] = 0.f;
+                m_dirZ[uq] = 0.f;
+                m_dirUnit[uq] = 0U;
             }
 
-            const std::size_t nP(m_cid.size());
-            m_nWords = (nP + 63U) >> 6U;
-            m_useGrid = (singleAxisCut < 1.e5f);
+            const std::size_t w(uq >> 6U);
+            const uint64_t bit(1ULL << (uq & 63U));
+            m_validBits[w] |= bit;
 
-            if ((0U == nP) || !m_useGrid)
-                return;
-
-            m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-            m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-            m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-
-            const float pad(singleAxisCut + 1.f);
-            for (std::size_t k = 0U; k < nP; ++k)
+            if (m_useGrid)
             {
-                const std::size_t w(k >> 6U);
-                const uint64_t bit(1ULL << (k & 63U));
-                const int xLo(SlabXY(m_minX[k] - pad)), xHi(SlabXY(m_maxX[k] + pad));
-                const int yLo(SlabXY(m_minY[k] - pad)), yHi(SlabXY(m_maxY[k] + pad));
-                const int zLo(SlabZ(m_minZ[k] - pad)), zHi(SlabZ(m_maxZ[k] + pad));
+                const int xLo(SlabXY(m_minX[uq] - m_pad)), xHi(SlabXY(m_maxX[uq] + m_pad));
+                const int yLo(SlabXY(m_minY[uq] - m_pad)), yHi(SlabXY(m_maxY[uq] + m_pad));
+                const int zLo(SlabZ(m_minZ[uq] - m_pad)), zHi(SlabZ(m_maxZ[uq] + m_pad));
 
                 for (int s = xLo; s <= xHi; ++s)
                     m_xSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
@@ -161,6 +131,78 @@ namespace
                     m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
                 for (int s = zLo; s <= zHi; ++s)
                     m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+            }
+        }
+
+        inline void ClearEntry(const int q)
+        {
+            const std::size_t uq(static_cast<std::size_t>(q));
+            const std::size_t w(uq >> 6U);
+            const uint64_t bit(1ULL << (uq & 63U));
+            if (0ULL == (m_validBits[w] & bit))
+                return;
+
+            const uint64_t clr(~bit);
+            m_validBits[w] &= clr;
+
+            if (m_useGrid)
+            {
+                const int xLo(SlabXY(m_minX[uq] - m_pad)), xHi(SlabXY(m_maxX[uq] + m_pad));
+                const int yLo(SlabXY(m_minY[uq] - m_pad)), yHi(SlabXY(m_maxY[uq] + m_pad));
+                const int zLo(SlabZ(m_minZ[uq] - m_pad)), zHi(SlabZ(m_maxZ[uq] + m_pad));
+
+                for (int s = xLo; s <= xHi; ++s)
+                    m_xSlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+                for (int s = yLo; s <= yHi; ++s)
+                    m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+                for (int s = zLo; s <= zHi; ++s)
+                    m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+            }
+        }
+
+        inline void UpdateEntry(const int q, const bool validP, const FastClusterGeom &g)
+        {
+            this->ClearEntry(q);
+            if (validP)
+                this->SetEntryInternal(q, g);
+        }
+
+        void Init(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
+            const std::vector<FastClusterGeom> &geoms, const float singleAxisCut)
+        {
+            m_nInit = nInit;
+            const std::size_t un(static_cast<std::size_t>(nInit));
+            m_nWords = (un + 63U) >> 6U;
+            m_useGrid = (singleAxisCut < 1.e5f);
+            m_pad = m_useGrid ? (singleAxisCut + 1.f) : 0.f;
+
+            m_validBits.assign(m_nWords, 0ULL);
+            m_minX.resize(un);
+            m_maxX.resize(un);
+            m_minY.resize(un);
+            m_maxY.resize(un);
+            m_minZ.resize(un);
+            m_maxZ.resize(un);
+            m_cx.resize(un);
+            m_cy.resize(un);
+            m_cz.resize(un);
+            m_rad.resize(un);
+            m_dirX.resize(un);
+            m_dirY.resize(un);
+            m_dirZ.resize(un);
+            m_dirUnit.resize(un);
+
+            if (m_useGrid)
+            {
+                m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+                m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+                m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+            }
+
+            for (int q = 0; q < nInit; ++q)
+            {
+                if (alive[q] && isValidParent[q])
+                    this->SetEntryInternal(q, geoms[q]);
             }
         }
     };
@@ -219,7 +261,14 @@ namespace
             // Proven: distanceToClosestHit > boolHitCut, closeHitFraction1 == 0, closeHitFraction2 == 0
             unsigned int nContactLayers(0U);
             float contactFraction(0.f);
-            FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+            if ((params.m_distanceThreshold > 0.f) &&
+                (((1.5f * dGeom.m_maxCellLengthScale) * params.m_distanceThreshold) >= (boolHitCut * 0.9999f)))
+            {
+                FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+            }
+
+            if ((nContactLayers <= gateCuts.m_cutNLayers) && (gateCuts.m_cutConeFraction1 >= 1.f))
+                return false;
 
             float coneFraction1(0.f), coneFraction2(0.f), coneFraction3(0.f);
             FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
@@ -395,15 +444,16 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
     gateCuts.m_canSkipFarHits = (m_contactCutCloseHitFraction1 >= 0.f) && (m_contactCutCloseHitFraction2 >= 0.f);
 
     ParentSoATable parentTable;
-    parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
-    bool parentTableDirty(false);
+    parentTable.Init(nInit, alive, isValidParent, geoms, singleAxisCut);
+
+    std::vector<std::vector<int> > daughtersByParent(nInit);
 
     auto evalDaughterFull = [&](const int d, std::vector<FastNeutralContact> &outContacts)
     {
         outContacts.clear();
 
-        const std::size_t nP(parentTable.m_cid.size());
-        if (0U == nP)
+        const std::size_t nWords(parentTable.m_nWords);
+        if (0U == nWords)
             return;
 
         const FastClusterGeom &dGeom(geoms[d]);
@@ -415,7 +465,7 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
         const float dCz(dGeom.m_sphereCentre.GetZ());
         const float dRad(dGeom.m_sphereRadius);
 
-        const int *const pCid(&parentTable.m_cid[0]);
+        const uint64_t *const validBits(&parentTable.m_validBits[0]);
         const float *const pMinX(&parentTable.m_minX[0]);
         const float *const pMaxX(&parentTable.m_maxX[0]);
         const float *const pMinY(&parentTable.m_minY[0]);
@@ -447,7 +497,6 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
             }
         }
 
-        const std::size_t nWords(parentTable.m_nWords);
         const bool useGrid(parentTable.m_useGrid);
         const int xLo(useGrid ? ParentSoATable::SlabXY(dMinX) : 0);
         const int xHi(useGrid ? ParentSoATable::SlabXY(dMaxX) : 0);
@@ -466,24 +515,31 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
             uint64_t mask(0ULL);
             if (useGrid)
             {
+                if (0ULL == validBits[w])
+                    continue;
+
                 uint64_t mx(xSlabs[static_cast<std::size_t>(xLo) * nWords + w]);
                 for (int s = xLo + 1; s <= xHi; ++s)
                     mx |= xSlabs[static_cast<std::size_t>(s) * nWords + w];
+                if (0ULL == mx)
+                    continue;
 
                 uint64_t my(ySlabs[static_cast<std::size_t>(yLo) * nWords + w]);
                 for (int s = yLo + 1; s <= yHi; ++s)
                     my |= ySlabs[static_cast<std::size_t>(s) * nWords + w];
+                mx &= my;
+                if (0ULL == mx)
+                    continue;
 
                 uint64_t mz(zSlabs[static_cast<std::size_t>(zLo) * nWords + w]);
                 for (int s = zLo + 1; s <= zHi; ++s)
                     mz |= zSlabs[static_cast<std::size_t>(s) * nWords + w];
 
-                mask = mx & my & mz;
+                mask = mx & mz;
             }
             else
             {
-                const std::size_t rem(nP - (w << 6U));
-                mask = (rem >= 64U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                mask = validBits[w];
             }
 
             while (0ULL != mask)
@@ -491,6 +547,9 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 const int bit(__builtin_ctzll(mask));
                 mask &= (mask - 1ULL);
                 const std::size_t k((w << 6U) + static_cast<std::size_t>(bit));
+                const int q(static_cast<int>(k));
+                if (q == d)
+                    continue;
 
                 const float az = (dMinZ > pMaxZ[k]) ? (dMinZ - pMaxZ[k]) : ((pMinZ[k] > dMaxZ) ? (pMinZ[k] - dMaxZ) : 0.f);
                 if (az > singleAxisCut)
@@ -510,10 +569,6 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
                     continue;
 
-                const int q(pCid[k]);
-                if (q == d)
-                    continue;
-
                 if (dDirUnit && (0U != pDirUnit[k]) &&
                     ((((dDirX * pDirX[k]) + (dDirY * pDirY[k])) + (dDirZ * pDirZ[k])) < minCosSafe))
                 {
@@ -523,7 +578,12 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 const float sdx(dCx - pCx[k]);
                 const float sdy(dCy - pCy[k]);
                 const float sdz(dCz - pCz[k]);
-                const float centreSep(std::sqrt(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz)));
+                const float centreDistSq(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz));
+                const float maxSphereSep((maxCut + dRad) + pRad[k]);
+                if ((maxCut < 1.e18f) && (centreDistSq > (((maxSphereSep * maxSphereSep) * 1.0001f) + 1.e-2f)))
+                    continue;
+
+                const float centreSep(std::sqrt(centreDistSq));
                 if ((centreSep - dRad - pRad[k]) > maxCut)
                     continue;
 
@@ -537,6 +597,7 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 if (alreadyPassedCuts || this->PassesClusterContactCuts(candidate))
                 {
                     outContacts.push_back(FastNeutralContact{q, this->GetEvidenceForMerge(candidate)});
+                    daughtersByParent[q].push_back(d);
                 }
             }
         }
@@ -635,12 +696,6 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 const int last(lastEvalPass[d]);
                 if (0 == last)
                 {
-                    if (parentTableDirty)
-                    {
-                        parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
-                        parentTableDirty = false;
-                    }
-
                     evalDaughterFull(d, scratchContacts);
                     contactsByDaughter[d].swap(scratchContacts);
                     scoreDaughter(d);
@@ -681,6 +736,7 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                     if (alreadyPassedCuts || this->PassesClusterContactCuts(candidate))
                     {
                         newContacts.push_back(FastNeutralContact{q, this->GetEvidenceForMerge(candidate)});
+                        daughtersByParent[q].push_back(d);
                     }
                 }
 
@@ -778,37 +834,51 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 }
             }
 
-            for (std::size_t sIdx = 0U, nSD = sortedDaughterCids.size(); sIdx < nSD; ++sIdx)
+            auto collectReverseDaughters = [&](const int targetParentCid)
             {
-                const int d(sortedDaughterCids[sIdx]);
-                if ((d == bestDaughterCid) || !alive[d])
-                    continue;
-
-                const std::vector<FastNeutralContact> &cVec(contactsByDaughter[d]);
-                if (cVec.empty())
-                    continue;
-
-                const FastNeutralContact *const cPtr(&cVec[0]);
-                const std::size_t nC(cVec.size());
-                for (std::size_t k = 0U; k < nC; ++k)
+                std::vector<int> &rev(daughtersByParent[targetParentCid]);
+                std::size_t writePos(0U);
+                for (std::size_t r = 0U, nR = rev.size(); r < nR; ++r)
                 {
-                    const int pCid(cPtr[k].m_parentCid);
-                    if ((pCid == bestParentCid) || (pCid == bestDaughterCid))
+                    const int d(rev[r]);
+                    if (!alive[d])
+                        continue;
+
+                    const std::vector<FastNeutralContact> &cVec(contactsByDaughter[d]);
+                    bool stillHasTarget(false);
+                    for (std::size_t k = 0U, nC = cVec.size(); k < nC; ++k)
                     {
-                        if (affectedStamp[d] != passIdx)
+                        if (cVec[k].m_parentCid >= targetParentCid)
                         {
-                            affectedStamp[d] = passIdx;
-                            affectedCids.push_back(d);
+                            stillHasTarget = (cVec[k].m_parentCid == targetParentCid);
+                            break;
                         }
-                        break;
+                    }
+
+                    if (!stillHasTarget)
+                        continue;
+
+                    if ((writePos == 0U) || (rev[writePos - 1U] != d))
+                        rev[writePos++] = d;
+
+                    if ((d != bestDaughterCid) && isValidDaughter[d] && (affectedStamp[d] != passIdx))
+                    {
+                        affectedStamp[d] = passIdx;
+                        affectedCids.push_back(d);
                     }
                 }
-            }
+                rev.resize(writePos);
+            };
+
+            collectReverseDaughters(bestParentCid);
+            collectReverseDaughters(bestDaughterCid);
+            daughtersByParent[bestDaughterCid].clear();
             std::sort(affectedCids.begin(), affectedCids.end());
 
             contactsByDaughter[bestDaughterCid].clear();
             dHasBest[bestDaughterCid] = 0U;
             alive[bestDaughterCid] = 0U;
+            parentTable.ClearEntry(bestDaughterCid);
             shouldRecalculate = true;
 
             const Cluster *const pBestParentCluster(clusters[bestParentCid]);
@@ -849,9 +919,9 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
             if (validP || validD)
                 geoms[bestParentCid].Build(pBestParentCluster);
 
+            parentTable.UpdateEntry(bestParentCid, validP, geoms[bestParentCid]);
             lastModifiedPass[bestParentCid] = passIdx;
             lastEvalPass[bestParentCid] = 0;
-            parentTableDirty = true;
 
             std::vector<int>::iterator modPos = std::lower_bound(modifiedCids.begin(), modifiedCids.end(), bestParentCid);
             if ((modifiedCids.end() == modPos) || (*modPos != bestParentCid))

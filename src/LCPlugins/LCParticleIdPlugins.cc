@@ -12,10 +12,43 @@
 
 #include "LCPlugins/LCParticleIdPlugins.h"
 
+#include <cstdint>
+
 using namespace pandora;
 
 namespace lc_content
 {
+
+namespace
+{
+    struct SmallLayerSet
+    {
+        uint64_t    m_bits[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint32_t    m_count = 0u;
+        uint32_t    m_min = std::numeric_limits<uint32_t>::max();
+        uint32_t    m_max = 0u;
+
+        inline void insert(const unsigned int v)
+        {
+            if (v < 256u)
+            {
+                const unsigned int w(v >> 6u);
+                const uint64_t mask(1ULL << (v & 63u));
+                if (0ULL == (m_bits[w] & mask))
+                {
+                    m_bits[w] |= mask;
+                    ++m_count;
+                    if (v < m_min) m_min = v;
+                    if (v > m_max) m_max = v;
+                }
+            }
+        }
+
+        inline unsigned int size() const { return m_count; }
+        inline unsigned int minVal() const { return m_min; }
+        inline unsigned int maxVal() const { return m_max; }
+    };
+}
 
 LCParticleIdPlugins::LCEmShowerId::LCEmShowerId() :
     m_mipCut_0(0.9f),
@@ -100,27 +133,33 @@ bool LCParticleIdPlugins::LCEmShowerId::IsMatch(const Cluster *const pCluster) c
     if (clusterRms > rmsCut)
         return false;
 
-    const CartesianVector &clusterDirection(pCluster->GetFitToAllHitsResult().IsFitSuccessful() ?
-        pCluster->GetFitToAllHitsResult().GetDirection() : pCluster->GetInitialDirection());
-
-    const CartesianVector &clusterIntercept(pCluster->GetFitToAllHitsResult().IsFitSuccessful() ?
-        pCluster->GetFitToAllHitsResult().GetIntercept() : CartesianVector(0.f, 0.f, 0.f));
+    const bool fitSuccessful(clusterFitResult.IsFitSuccessful());
+    const CartesianVector &clusterDirection(fitSuccessful ?
+        clusterFitResult.GetDirection() : pCluster->GetInitialDirection());
 
     // Calculate properties of longitudinal shower profile: layer90 and shower max layer
     bool foundLayer90(false);
     float layer90EnergySum(0.f), showerMaxRadLengths(0.f), energyAboveHighRadLengths(0.f);
     float nRadiationLengths(0.f), nRadiationLengthsInLastLayer(0.f), maxEnergyInlayer(0.f);
-    HitEnergyDistanceVector hitEnergyDistanceVector;
 
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
     const unsigned int innerPseudoLayer(pCluster->GetInnerPseudoLayer());
+    const unsigned int outerPseudoLayer(pCluster->GetOuterPseudoLayer());
     const unsigned int firstPseudoLayer(this->GetPandora().GetPlugins()->GetPseudoLayerPlugin()->GetPseudoLayerAtIp());
 
-    for (unsigned int iLayer = innerPseudoLayer, outerPseudoLayer = pCluster->GetOuterPseudoLayer(); iLayer <= outerPseudoLayer; ++iLayer)
-    {
-        OrderedCaloHitList::const_iterator iter = orderedCaloHitList.find(iLayer);
+    OrderedCaloHitList::const_iterator iter(orderedCaloHitList.lower_bound(innerPseudoLayer));
+    const OrderedCaloHitList::const_iterator iterEnd(orderedCaloHitList.end());
+    const OrderedCaloHitList::const_iterator startIter(iter);
 
-        if ((orderedCaloHitList.end() == iter) || (iter->second->empty()))
+    bool hasCachedCos(false);
+    float cachedNx(0.f), cachedNy(0.f), cachedNz(0.f), cachedCosAngle(0.f);
+
+    for (unsigned int iLayer = innerPseudoLayer; iLayer <= outerPseudoLayer; ++iLayer)
+    {
+        while ((iter != iterEnd) && (iter->first < iLayer))
+            ++iter;
+
+        if ((iter == iterEnd) || (iter->first != iLayer) || (iter->second->empty()))
         {
             nRadiationLengths += nRadiationLengthsInLastLayer;
             continue;
@@ -131,21 +170,32 @@ bool LCParticleIdPlugins::LCEmShowerId::IsMatch(const Cluster *const pCluster) c
         if (0 == nHitsInLayer)
             throw StatusCodeException(STATUS_CODE_FAILURE);
 
-        // Extract information from the calo hits
+        // Extract longitudinal information from the calo hits without radial distance work
         float energyInLayer(0.f);
         float nRadiationLengthsInLayer(0.f);
 
         for (CaloHitList::const_iterator hitIter = iter->second->begin(), hitIterEnd = iter->second->end(); hitIter != hitIterEnd; ++hitIter)
         {
-            float cosOpeningAngle(std::fabs((*hitIter)->GetCellNormalVector().GetCosOpeningAngle(clusterDirection)));
-            cosOpeningAngle = std::max(cosOpeningAngle, m_minCosAngle);
+            const CaloHit *const pHit(*hitIter);
+            const CartesianVector &nrm(pHit->GetCellNormalVector());
+            float cosOpeningAngle(0.f);
+            if (hasCachedCos && (nrm.GetX() == cachedNx) && (nrm.GetY() == cachedNy) && (nrm.GetZ() == cachedNz))
+            {
+                cosOpeningAngle = cachedCosAngle;
+            }
+            else
+            {
+                cosOpeningAngle = std::max(std::fabs(nrm.GetCosOpeningAngle(clusterDirection)), m_minCosAngle);
+                cachedNx = nrm.GetX();
+                cachedNy = nrm.GetY();
+                cachedNz = nrm.GetZ();
+                cachedCosAngle = cosOpeningAngle;
+                hasCachedCos = true;
+            }
 
-            const float hitEnergy((*hitIter)->GetElectromagneticEnergy());
+            const float hitEnergy(pHit->GetElectromagneticEnergy());
             energyInLayer += hitEnergy;
-            nRadiationLengthsInLayer += (*hitIter)->GetNCellRadiationLengths() / cosOpeningAngle;
-
-            const float radialDistance(((*hitIter)->GetPositionVector() - clusterIntercept).GetCrossProduct(clusterDirection).GetMagnitude());
-            hitEnergyDistanceVector.push_back(HitEnergyDistance(hitEnergy, radialDistance));
+            nRadiationLengthsInLayer += pHit->GetNCellRadiationLengths() / cosOpeningAngle;
         }
 
         layer90EnergySum += energyInLayer;
@@ -192,17 +242,73 @@ bool LCParticleIdPlugins::LCEmShowerId::IsMatch(const Cluster *const pCluster) c
     if (energyAboveHighRadLengths > m_maxHighRadLengthEnergyFraction * totalElectromagneticEnergy)
         return false;
 
-    // Cut on transverse shower profile properties
-    std::sort(hitEnergyDistanceVector.begin(), hitEnergyDistanceVector.end(), LCEmShowerId::SortHitsByDistance);
+    // Cut on transverse shower profile properties (only evaluated for longitudinal survivors)
+    const CartesianVector clusterIntercept(fitSuccessful ?
+        clusterFitResult.GetIntercept() : CartesianVector(0.f, 0.f, 0.f));
+
+    const float target90Energy(0.9f * totalElectromagneticEnergy);
+    if ((m_maxRadial90 > 0.f) && (totalElectromagneticEnergy > 0.f))
+    {
+        const float innerTight(m_maxRadial90 * 0.9998f);
+        const float innerTightSq(innerTight * innerTight);
+        const float outerLoose(m_maxRadial90 * 1.0002f + 1.e-3f);
+        const float outerLooseSq(outerLoose * outerLoose);
+        double definiteInSum(0.);
+        double possibleInSum(0.);
+
+        for (OrderedCaloHitList::const_iterator lIter = startIter; (lIter != iterEnd) && (lIter->first <= outerPseudoLayer); ++lIter)
+        {
+            if (lIter->second->empty())
+                continue;
+
+            for (CaloHitList::const_iterator hitIter = lIter->second->begin(), hitIterEnd = lIter->second->end(); hitIter != hitIterEnd; ++hitIter)
+            {
+                const float hitEnergy((*hitIter)->GetElectromagneticEnergy());
+                const float radialDistSq(((*hitIter)->GetPositionVector() - clusterIntercept).GetCrossProduct(clusterDirection).GetMagnitudeSquared());
+                if (radialDistSq <= outerLooseSq)
+                {
+                    possibleInSum += hitEnergy;
+                    if (radialDistSq <= innerTightSq)
+                        definiteInSum += hitEnergy;
+                }
+            }
+        }
+
+        const double margin(static_cast<double>(totalElectromagneticEnergy) * 1.e-4 + 1.e-5);
+        if (definiteInSum > (static_cast<double>(target90Energy) + margin))
+            return true;
+        if (possibleInSum < (static_cast<double>(target90Energy) - margin))
+            return false;
+    }
+
+    thread_local HitEnergyDistanceVector t_hitEnergyDistanceVector;
+    t_hitEnergyDistanceVector.clear();
+    if (t_hitEnergyDistanceVector.capacity() < pCluster->GetNCaloHits())
+        t_hitEnergyDistanceVector.reserve(pCluster->GetNCaloHits());
+
+    for (OrderedCaloHitList::const_iterator lIter = startIter; (lIter != iterEnd) && (lIter->first <= outerPseudoLayer); ++lIter)
+    {
+        if (lIter->second->empty())
+            continue;
+
+        for (CaloHitList::const_iterator hitIter = lIter->second->begin(), hitIterEnd = lIter->second->end(); hitIter != hitIterEnd; ++hitIter)
+        {
+            const float hitEnergy((*hitIter)->GetElectromagneticEnergy());
+            const float radialDistance(((*hitIter)->GetPositionVector() - clusterIntercept).GetCrossProduct(clusterDirection).GetMagnitude());
+            t_hitEnergyDistanceVector.emplace_back(hitEnergy, radialDistance);
+        }
+    }
+
+    std::sort(t_hitEnergyDistanceVector.begin(), t_hitEnergyDistanceVector.end(), LCEmShowerId::SortHitsByDistance);
     float radial90EnergySum(0.f), radial90(std::numeric_limits<float>::max());
 
-    for (HitEnergyDistanceVector::const_iterator iter = hitEnergyDistanceVector.begin(), iterEnd = hitEnergyDistanceVector.end(); iter != iterEnd; ++iter)
+    for (HitEnergyDistanceVector::const_iterator vIter = t_hitEnergyDistanceVector.begin(), vIterEnd = t_hitEnergyDistanceVector.end(); vIter != vIterEnd; ++vIter)
     {
-        radial90EnergySum += iter->first;
+        radial90EnergySum += vIter->first;
 
         if (radial90EnergySum > 0.9f * totalElectromagneticEnergy)
         {
-            radial90 = iter->second;
+            radial90 = vIter->second;
             break;
         }
     }
@@ -506,11 +612,12 @@ bool LCParticleIdPlugins::LCMuonId::IsMatch(const Cluster *const pCluster) const
     unsigned int nECalHits(0), nHCalHits(0), nMuonHits(0), nECalMipHits(0), nHCalMipHits(0), nHCalEndCapHits(0), nHCalBarrelHits(0);
     float energyECal(0.), energyHCal(0.), directionCosine(0.);
 
-    typedef std::set<unsigned int> LayerList;
-    LayerList pseudoLayersECal, pseudoLayersHCal, pseudoLayersMuon, layersECal, layersHCal;
+    SmallLayerSet pseudoLayersECal, pseudoLayersHCal, pseudoLayersMuon, layersECal, layersHCal;
 
     const CartesianVector &momentum(pTrack->GetTrackStateAtCalorimeter().GetMomentum());
     const OrderedCaloHitList &orderedCaloHitList(pCluster->GetOrderedCaloHitList());
+    bool hasMuonCosCache(false);
+    float mCachedNx(0.f), mCachedNy(0.f), mCachedNz(0.f), mCachedCos(0.f);
 
     for (OrderedCaloHitList::const_iterator iter = orderedCaloHitList.begin(), iterEnd = orderedCaloHitList.end(); iter != iterEnd; ++iter)
     {
@@ -532,7 +639,20 @@ bool LCParticleIdPlugins::LCMuonId::IsMatch(const Cluster *const pCluster) const
                 layersECal.insert(layer);
 
                 energyECal += pCaloHit->GetHadronicEnergy();
-                directionCosine += momentum.GetCosOpeningAngle(pCaloHit->GetCellNormalVector());
+                const CartesianVector &nrm(pCaloHit->GetCellNormalVector());
+                if (hasMuonCosCache && (nrm.GetX() == mCachedNx) && (nrm.GetY() == mCachedNy) && (nrm.GetZ() == mCachedNz))
+                {
+                    directionCosine += mCachedCos;
+                }
+                else
+                {
+                    mCachedCos = momentum.GetCosOpeningAngle(nrm);
+                    mCachedNx = nrm.GetX();
+                    mCachedNy = nrm.GetY();
+                    mCachedNz = nrm.GetZ();
+                    hasMuonCosCache = true;
+                    directionCosine += mCachedCos;
+                }
             }
 
             else if (pCaloHit->GetHitType() == HCAL)
@@ -574,7 +694,7 @@ bool LCParticleIdPlugins::LCMuonId::IsMatch(const Cluster *const pCluster) const
         if (!m_shouldPerformGapCheck || (nPseudoLayersHCal < m_minHCalLayersForGapCheck) || (nMuonHits < m_minMuonHitsForGapCheck))
             return false;
 
-        if (!ClusterHelper::DoesClusterCrossGapRegion(this->GetPandora(), pCluster, *(pseudoLayersHCal.begin()), *(pseudoLayersHCal.rbegin())))
+        if (!ClusterHelper::DoesClusterCrossGapRegion(this->GetPandora(), pCluster, pseudoLayersHCal.minVal(), pseudoLayersHCal.maxVal()))
             return false;
     }
 
@@ -685,7 +805,7 @@ bool LCParticleIdPlugins::LCMuonId::IsMatch(const Cluster *const pCluster) const
     if (pseudoLayersMuon.size() > m_minMuonLayersForFit)
     { 
         ClusterFitResult newFitResult;
-        ClusterFitHelper::FitLayers(pCluster, *pseudoLayersMuon.begin(), *pseudoLayersMuon.rbegin(), newFitResult);
+        ClusterFitHelper::FitLayers(pCluster, pseudoLayersMuon.minVal(), pseudoLayersMuon.maxVal(), newFitResult);
 
         if (newFitResult.IsFitSuccessful())
             muonRms = newFitResult.GetRms();

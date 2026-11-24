@@ -124,14 +124,28 @@ private:
     pandora::StatusCode GetMinDistanceToTrackFromHits(const pandora::CaloHitList &caloHitList, const float maxRelevantDistance,
         float &minDistance, const pandora::Track *&pMinTrack) const;
 
+    pandora::StatusCode GetMinDistanceToTrackOrdered(const pandora::CaloHitList &orderedHitList, const unsigned int innerLayer,
+        const unsigned int firstLayerCount, const float cluHadEnergy, const float maxRelevantDistance,
+        float &minDistance, const pandora::Track *&pMinTrack) const;
+
+    void EvaluateTracksAgainstSearchHits(const uint32_t nHits, const float sumX, const float sumY, const float sumZ,
+        const pandora::CartesianVector &cluInitialDir, const float cluHadEnergy, const float maxRelevantDistance,
+        float &minDistance, const pandora::Track *&pMinTrack) const;
+
     mutable std::vector<PrecomputedTrack>           m_precomputedTracks;
     mutable std::vector<TrackIndexKDNode3D>         m_trackNodes;
     mutable TrackIndexKDTree3D                      m_tracksKdTree;
     mutable std::vector<pandora::CartesianVector>   m_searchHitPositions;
+    mutable std::vector<float>                      m_searchHitX;
+    mutable std::vector<float>                      m_searchHitY;
+    mutable std::vector<float>                      m_searchHitZ;
     mutable std::vector<uint32_t>                   m_candTrackIndices;
     mutable std::vector<uint8_t>                    m_peakPassPreCut;
     mutable std::vector<uint8_t>                    m_peakSafeSkip;
     mutable std::vector<uint8_t>                    m_peakIsPhoton;
+    mutable pandora::CaloHitList                    m_orderedPeakHits;
+    mutable std::vector<uint32_t>                   m_peakLayerCounts;
+    mutable std::vector<uint32_t>                   m_peakLayerOffsets;
     mutable signed char                             m_isFineGranularity[16];
     const LikelihoodPDFObject                      *m_pdfSlots[6];
 

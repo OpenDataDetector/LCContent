@@ -9,6 +9,7 @@
 #define LC_CONE_CLUSTERING_ALGORITHM_H 1
 
 #include "Pandora/Algorithm.h"
+#include "Api/PandoraContentApi.h"
 
 #include "Helpers/ClusterFitHelper.h"
 
@@ -38,7 +39,6 @@ public:
 private:
     struct HitEvalContext
     {
-        const pandora::CaloHit         *pCaloHit;
         pandora::CartesianVector        hitPosition;
         pandora::CartesianVector        expectedDirection;
         unsigned int                    pseudoLayer;
@@ -48,6 +48,27 @@ private:
         float                           invSameLayerCutSq;
         float                           tanConeAngle;
         float                           conePadTerm;
+    };
+
+    struct HitRecordData
+    {
+        const pandora::CaloHit         *pCaloHit;
+        pandora::CartesianVector        cellNormalVector;
+        float                           hadronicEnergy;
+        float                           inputEnergy;
+        uint8_t                         isPossibleMip;
+    };
+
+    struct Node4DRank
+    {
+        float       coords[3];
+        uint32_t    packed;     ///< (pseudoLayer << 22) | uint32_t(selId + 1) when fast-packed, else selId index
+    };
+
+    struct Node4DFloat
+    {
+        float       dims[4];
+        int32_t     selId;
     };
 
     struct LayerSpan
@@ -86,11 +107,13 @@ private:
         pandora::CartesianVector GetCentroid() const;
     };
 
-    struct alignas(64) SpanLeaf
+    struct RawSpanItem
     {
         uint32_t    cid;
-        uint16_t    flags;      ///< bit0: bypassCone (trackSeedCutOff), bit1: hasDir2, bit2: dir1MipScale5, bit3: dir2InitScale5
-        uint16_t    reserved;
+        uint32_t    spanCount;
+        uint32_t    spanOffset;
+        uint16_t    flags;
+        uint16_t    pad;
         float       minX;
         float       minY;
         float       minZ;
@@ -103,40 +126,177 @@ private:
         float       u2x;
         float       u2y;
         float       u2z;
-        float       pad;
     };
 
-    struct SpanBVHNode
+    struct alignas(32) SpanLeafBlock8
+    {
+        float       minX[8];
+        float       minY[8];
+        float       minZ[8];
+        float       maxX[8];
+        float       maxY[8];
+        float       maxZ[8];
+        float       u1x[8];
+        float       u1y[8];
+        float       u1z[8];
+        float       u2x[8];
+        float       u2y[8];
+        float       u2z[8];
+        uint32_t    cid[8];
+        uint16_t    flags[8];   ///< bit0: bypass, bit1: fitOk, bit2: mip5, bit3: u1Init5, bit4: u2Init5, bit5: unscaled, bit6: evalTkSeed, bit7: isTkSeeded, bit8: multiHit
+        uint32_t    spanCount[8];
+        uint32_t    spanOffset[8];
+        float       bUMinX;
+        float       bUMinY;
+        float       bUMinZ;
+        float       bUMaxX;
+        float       bUMaxY;
+        float       bUMaxZ;
+        float       bUpMin;
+        float       bUpMax;
+        uint16_t    blockFlags;
+        uint8_t     count;
+        uint8_t     pad0;
+        uint32_t    pad1;
+    };
+
+    struct alignas(32) SpanBVHNode8
+    {
+        float       minX[8];
+        float       minY[8];
+        float       minZ[8];
+        float       maxX[8];
+        float       maxY[8];
+        float       maxZ[8];
+        float       uMinX[8];
+        float       uMinY[8];
+        float       uMinZ[8];
+        float       uMaxX[8];
+        float       uMaxY[8];
+        float       uMaxZ[8];
+        float       upMin[8];
+        float       upMax[8];
+        int32_t     childIdx[8];    ///< >= 0: child SpanBVHNode8 index; < 0: ~leafBlockIdx
+        uint16_t    flags[8];
+        uint16_t    unionFlags;
+        uint8_t     childCount;
+        uint8_t     pad[13];
+    };
+
+    struct LayerSpanIndex
+    {
+        enum { LEAF_CAP = 8 };
+
+        std::vector<SpanLeafBlock8> blocks;
+        std::vector<SpanBVHNode8>   nodes;
+        float                       rMinX;
+        float                       rMinY;
+        float                       rMinZ;
+        float                       rMaxX;
+        float                       rMaxY;
+        float                       rMaxZ;
+        unsigned int                lastRefreshedEpoch;
+        uint16_t                    rootFlags;
+
+        LayerSpanIndex() :
+            rMinX(0.f), rMinY(0.f), rMinZ(0.f),
+            rMaxX(0.f), rMaxY(0.f), rMaxZ(0.f),
+            lastRefreshedEpoch(0u), rootFlags(0u)
+        {
+        }
+
+        void clear()
+        {
+            blocks.clear();
+            nodes.clear();
+            lastRefreshedEpoch = 0u;
+            rootFlags = 0u;
+        }
+
+        bool empty() const { return blocks.empty(); }
+
+        void Build(std::vector<RawSpanItem> &items, const unsigned int fitEpoch, std::vector<int32_t> &cidToLoc);
+        void PropagateNodeDirections();
+    };
+
+    struct RawTrackSeedItem
+    {
+        uint32_t    cid;
+        int32_t     packedLoc;
+        float       tx;
+        float       ty;
+        float       tz;
+        float       ix;
+        float       iy;
+        float       iz;
+    };
+
+    struct alignas(32) TrackSeedBlock8
+    {
+        float       tx[8];
+        float       ty[8];
+        float       tz[8];
+        float       ix[8];
+        float       iy[8];
+        float       iz[8];
+        uint32_t    cid[8];
+        int32_t     packedLoc[8];
+        uint8_t     count;
+        uint8_t     pad[31];
+    };
+
+    struct TrackSeedBVHNode
     {
         float       minX;
         float       minY;
         float       minZ;
-        int32_t     leftOrStart;
+        int32_t     leftOrBlock;
         float       maxX;
         float       maxY;
         float       maxZ;
         int32_t     count;
     };
 
-    struct LayerSpanIndex
+    struct LayerTrackSeedIndex
     {
-        enum { LEAF_CAP = 4, MIN_SPANS_FOR_BVH = 20 };
+        enum { LEAF_CAP = 8 };
 
-        std::vector<SpanLeaf>       leaves;
-        std::vector<SpanBVHNode>    nodes;
+        std::vector<TrackSeedBlock8>    blocks;
+        std::vector<TrackSeedBVHNode>   nodes;
+        float                           bMinX;
+        float                           bMinY;
+        float                           bMinZ;
+        float                           bMaxX;
+        float                           bMaxY;
+        float                           bMaxZ;
+
+        LayerTrackSeedIndex() :
+            bMinX(0.f), bMinY(0.f), bMinZ(0.f),
+            bMaxX(0.f), bMaxY(0.f), bMaxZ(0.f)
+        {
+        }
 
         void clear()
         {
-            leaves.clear();
+            blocks.clear();
             nodes.clear();
         }
 
-        bool empty() const { return leaves.empty(); }
+        bool empty() const { return blocks.empty(); }
 
-        void Build();
+        void Build(std::vector<RawTrackSeedItem> &items);
+    };
 
-        template <typename Visitor>
-        void Query(const float qx, const float qy, const float qz, const float maxDistSq, Visitor visitLeaf) const;
+    struct ClusterSortKey
+    {
+        uint32_t    nCaloHits;
+        float       sortEnergy;
+    };
+
+    struct CandRef
+    {
+        uint32_t    cid;
+        int32_t     packedLoc;
     };
 
     struct ClusterState
@@ -147,9 +307,11 @@ private:
         unsigned int                            nCaloHits;
         unsigned int                            nPossibleMipHits;
         unsigned int                            fittedNHits;
+        unsigned int                            fitUpdatedEpoch;
         double                                  hadronicEnergy;
         float                                   trackSeedEnergy;
         bool                                    isTrackSeeded;
+        bool                                    fitDirty;
         mutable bool                            initialDirDirty;
         mutable pandora::CartesianVector        initialDirection;
         pandora::CartesianVector                innerExpectedDirSum;
@@ -158,14 +320,16 @@ private:
         uint64_t                                trackLikeBits[4];
         std::vector<uint8_t>                    trackLikeExtra;
         std::vector<const pandora::CaloHit *>   hitCaloHits;
-        std::vector<pandora::CartesianVector>   hitPositions;
+        std::vector<float>                      hitPosX;
+        std::vector<float>                      hitPosY;
+        std::vector<float>                      hitPosZ;
         std::vector<LayerSpan>                  layerSpans;
         pandora::ClusterFitPointList            cachedFitPoints;
 
         ClusterState();
 
         void Reset();
-        void RecordHit(const HitEvalContext &ctx);
+        void RecordHit(const HitEvalContext &ctx, const HitRecordData &rec);
         const pandora::CartesianVector &GetInitialDirection() const;
         const LayerSpan *FindLayerSpan(const unsigned int searchLayer) const;
         bool HasLayer(const unsigned int searchLayer) const;
@@ -217,43 +381,85 @@ private:
 
     typedef KDTreeLinkerAlgo<int32_t, 3> TrackKDTree3D;
     typedef KDTreeNodeInfoT<int32_t, 3> TrackKDNode3D;
-    typedef KDTreeLinkerAlgo<int32_t, 4> HitKDTree4D;
-    typedef KDTreeNodeInfoT<int32_t, 4> HitKDNode4D;
 
     struct ScratchWorkspace
     {
-        std::vector<const pandora::CaloHit *>   selectableHits;
-        std::vector<HitEvalContext>             hitContexts;
-        ClusterStatePool                        clusterStates;
-        std::vector<TrackKDNode3D>              trackNodes;
-        std::vector<std::vector<uint32_t> >     layerSelectableIds;
-        std::vector<int32_t>                    selHitClusterId;
-        std::vector<int32_t>                    selHitLocalIdx;
-        std::vector<LayerSpanIndex>             layerSpanIndices;
-        std::vector<uint32_t>                   seenStamp;
-        std::vector<TrackKDNode3D>              foundTracks;
-        std::vector<uint32_t>                   nearbyTrackClusterIds;
-        std::vector<uint32_t>                   nearbyClusterIds;
-        std::vector<uint32_t>                   trackCachePool;
-        std::vector<uint32_t>                   hitCachePool;
-        std::vector<HitKDNode4D>                hitNodes4D;
-        std::vector<HitKDNode4D>                foundHits4D;
-        HitKDTree4D                             hitsKdTree;
-        std::array<float, 4>                    minpos4;
-        std::array<float, 4>                    maxpos4;
-        unsigned int                            nAvailHits4D;
-        bool                                    hitsKdTreeBuilt;
-        mutable pandora::ClusterFitPointList    fitPoints;
+        enum
+        {
+            SAME_LAYER_HASH_BITS = 14,
+            SAME_LAYER_HASH_SIZE = (1 << SAME_LAYER_HASH_BITS),
+            SAME_LAYER_HASH_MASK = SAME_LAYER_HASH_SIZE - 1
+        };
 
-        std::vector<uint8_t>                    available;
-        std::vector<uint8_t>                    inWorklist;
-        std::vector<uint32_t>                   workRing;
-        std::vector<uint8_t>                    tracksCached;
-        std::vector<uint8_t>                    hitsCached;
-        std::vector<CacheSlice>                 trackSlices;
-        std::vector<CacheSlice>                 hitSlices;
-        std::array<float, 3>                    tkBoundsMin;
-        std::array<float, 3>                    tkBoundsMax;
+        const pandora::CaloHitList                     *pCurrentCaloHitList;
+        std::vector<HitEvalContext>                     hitContexts;
+        std::vector<HitRecordData>                      hitRecords;
+        std::vector<Node4DRank>                         nodes4D;
+        std::vector<Node4DFloat>                        nodes4DFallback;
+        std::vector<int32_t>                            kdRank;
+        bool                                            nodes4DPopulated;
+        bool                                            nodes4DFastPacked;
+        bool                                            kdRanksBuilt;
+        unsigned int                                    fitEpoch;
+        unsigned int                                    minSpanForAnyFit;
+
+        ClusterStatePool                                clusterStates;
+        std::vector<ClusterSortKey>                     clusterSortKeys;
+        std::vector<uint32_t>                           dirtyFitClusterIds;
+        std::vector<int32_t>                            cidToPackedLoc;
+        std::vector<TrackKDNode3D>                      trackNodes;
+        std::vector<uint32_t>                           layerSelOffsets;
+        std::vector<uint32_t>                           layerSelCursor;
+        std::vector<uint32_t>                           layerSelFlat;
+        std::vector<int32_t>                            selHitClusterId;
+        std::vector<int32_t>                            selHitLocalIdx;
+        std::vector<RawSpanItem>                        rawSpanItems;
+        std::vector<RawTrackSeedItem>                   rawTrackSeedItems;
+        std::vector<LayerSpanIndex>                     layerSpanIndices;
+        std::vector<LayerTrackSeedIndex>                layerTrackSeedIndices;
+        std::vector<uint32_t>                           seenStamp;
+        std::vector<TrackKDNode3D>                      foundTracks;
+        std::vector<uint32_t>                           nearbyTrackClusterIds;
+        std::vector<uint32_t>                           nearbyClusterIds;
+        std::vector<CandRef>                            nearbyCandRefs;
+        std::vector<uint32_t>                           trackCachePool;
+        std::vector<uint32_t>                           hitCachePool;
+        std::vector<uint32_t>                           pushBuf;
+        mutable pandora::ClusterFitPointList            fitPoints;
+        mutable PandoraContentApi::Cluster::Parameters  clusterParams;
+
+        std::vector<float>                              layerPosX;
+        std::vector<float>                              layerPosY;
+        std::vector<float>                              layerPosZ;
+        std::vector<int32_t>                            gridNext;
+        std::array<int32_t, SAME_LAYER_HASH_SIZE>       gridHead;
+        std::array<uint32_t, SAME_LAYER_HASH_SIZE>      gridBucketStamp;
+        uint32_t                                        gridStamp;
+
+        std::vector<uint8_t>                            available;
+        std::vector<uint8_t>                            inWorklist;
+        std::vector<uint32_t>                           workRing;
+        std::vector<uint8_t>                            tracksCached;
+        std::vector<uint8_t>                            hitsCached;
+        std::vector<CacheSlice>                         trackSlices;
+        std::vector<CacheSlice>                         hitSlices;
+        std::array<float, 3>                            tkBoundsMin;
+        std::array<float, 3>                            tkBoundsMax;
+
+        ScratchWorkspace() :
+            pCurrentCaloHitList(nullptr),
+            nodes4DPopulated(false),
+            nodes4DFastPacked(false),
+            kdRanksBuilt(false),
+            fitEpoch(0u),
+            minSpanForAnyFit(6u),
+            gridStamp(0u)
+        {
+            gridHead.fill(-1);
+            gridBucketStamp.fill(0u);
+            tkBoundsMin.fill(0.f);
+            tkBoundsMax.fill(0.f);
+        }
     };
 
     pandora::StatusCode Run();
@@ -262,10 +468,14 @@ private:
     pandora::StatusCode SeedClustersAndBuildTrackKDTree(const pandora::TrackList *const pTrackList,
         ClusterStatePool &clusterStates);
 
-    void UpdateClusterFitResults(ClusterStatePool &clusterStates) const;
+    void BuildExact4DKDRanks();
+
+    void RecordHitForCluster(const uint32_t cid, const uint32_t selId, const HitEvalContext &ctx);
+
+    void UpdateClusterFitResults(ClusterStatePool &clusterStates);
 
     void RefreshSpanIndexDirections(LayerSpanIndex &spanIdx, const ClusterStatePool &clusterStates,
-        const unsigned int searchLayer) const;
+        const unsigned int searchLayer, const unsigned int curFitEpoch) const;
 
     static bool SortClusterStatesByNHits(const ClusterState &lhs, const ClusterState &rhs);
 
@@ -276,19 +486,29 @@ private:
     HitEvalContext MakeHitEvalContext(const pandora::CaloHit *const pCaloHit) const;
 
     pandora::StatusCode FindHitsInPreviousLayers(const unsigned int pseudoLayer, const unsigned int minPseudoLayer,
-        const int maxTrackLikeLayer, const std::vector<uint32_t> &layerSelIds, uint32_t &curStamp);
+        const int maxTrackLikeLayer, const uint32_t *const layerSelIds, const uint32_t nLayerHits, uint32_t &curStamp);
 
-    pandora::StatusCode FindHitsInSameLayer(const unsigned int pseudoLayer, const std::vector<uint32_t> &layerSelIds,
-        uint32_t &curStamp);
+    pandora::StatusCode FindHitsInSameLayer(const unsigned int pseudoLayer, const uint32_t *const layerSelIds,
+        const uint32_t nLayerHits, uint32_t &curStamp);
 
     pandora::StatusCode GetGenericDistanceToHit(const ClusterState &state, const HitEvalContext &ctx,
         const unsigned int searchLayer, const float cutoff, float &genericDistance) const;
 
-    pandora::StatusCode GetDistanceToHitInSameLayer(const HitEvalContext &ctx, const LayerSpan &span,
-        const pandora::CartesianVector *const layerPositions, const float cutoff, float &distance) const;
+    pandora::StatusCode GetGenericDistanceFromSpanBlock(const SpanLeafBlock8 &blk, const int lane, const uint32_t cid,
+        const HitEvalContext &ctx, const float cutoff, float &genericDistance) const;
 
-    pandora::StatusCode GetConeApproachDistanceToHit(const HitEvalContext &ctx, const LayerSpan &span,
-        const pandora::CartesianVector *const layerPositions, const pandora::CartesianVector &clusterDirection,
+    pandora::StatusCode GetDistanceToHitInSameLayer(const HitEvalContext &ctx, const ClusterState &state,
+        const LayerSpan &span, const float cutoff, float &distance) const;
+
+    pandora::StatusCode GetConeApproachDistanceFromRawSpan(const HitEvalContext &ctx, const uint32_t cid,
+        const uint32_t nPositions, const uint32_t offset,
+        const float minX, const float minY, const float minZ,
+        const float maxX, const float maxY, const float maxZ,
+        const float ux, const float uy, const float uz,
+        const float maxRawDistance, float &distance) const;
+
+    pandora::StatusCode GetConeApproachDistanceToHit(const HitEvalContext &ctx, const ClusterState &state,
+        const LayerSpan &span, const pandora::CartesianVector &clusterDirection,
         const float maxRawDistance, float &distance) const;
 
     pandora::StatusCode GetConeApproachDistanceToHit(const HitEvalContext &ctx, const pandora::CartesianVector &clusterPosition,

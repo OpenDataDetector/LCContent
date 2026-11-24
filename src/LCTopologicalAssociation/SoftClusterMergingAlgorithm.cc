@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <immintrin.h>
 #include <limits>
 
 using namespace pandora;
@@ -69,6 +70,175 @@ void SoftClusterMergingAlgorithm::UniteClusters(const uint32_t p, const uint32_t
     const uint32_t rootQ(this->FindRootCluster(q));
     m_quickUnionId[p] = q;
     m_quickUnionId[rootP] = rootQ;
+}
+
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+void SoftClusterMergingAlgorithm::BuildBVH(const uint32_t nNodes, const float rootMin[3], const float rootMax[3])
+{
+    enum { LEAF_SIZE = 16 };
+
+    m_bvhNodes.clear();
+    m_bvhUniformCluster.clear();
+    m_bvhInternalOrder.clear();
+    const uint32_t estLeaves((nNodes + static_cast<uint32_t>(LEAF_SIZE) - 1u) / static_cast<uint32_t>(LEAF_SIZE));
+    m_bvhNodes.reserve(2u * estLeaves + 4u);
+    m_bvhUniformCluster.reserve(2u * estLeaves + 4u);
+    m_bvhInternalOrder.reserve(estLeaves + 2u);
+
+    SoftBVHNode rootNode{rootMin[0], rootMin[1], rootMin[2], 0u, rootMax[0], rootMax[1], rootMax[2], 0u};
+    m_bvhNodes.push_back(rootNode);
+    m_bvhNodes.push_back(rootNode);
+    m_bvhUniformCluster.push_back(-1);
+    m_bvhUniformCluster.push_back(-1);
+
+    struct BuildTask
+    {
+        uint32_t nodeIdx;
+        uint32_t lo;
+        uint32_t hi;
+    };
+
+    BuildTask stack[128];
+    int sp(0);
+    stack[sp++] = BuildTask{0u, 0u, nNodes};
+
+    BuildHit *const bh(m_buildHits.data());
+    const uint32_t *const origMap(m_hitToOrigCluster.data());
+    const float posInf(std::numeric_limits<float>::max());
+
+    while (sp > 0)
+    {
+        const BuildTask task(stack[--sp]);
+        const uint32_t cnt(task.hi - task.lo);
+
+        if (cnt <= static_cast<uint32_t>(LEAF_SIZE))
+        {
+            m_bvhNodes[task.nodeIdx].leftOrStart = task.lo;
+            m_bvhNodes[task.nodeIdx].count = cnt;
+            const uint32_t c0(origMap[bh[task.lo].hitIdx]);
+            bool allSame(true);
+            for (uint32_t k = task.lo + 1u; k < task.hi; ++k)
+            {
+                if (origMap[bh[k].hitIdx] != c0)
+                {
+                    allSame = false;
+                    break;
+                }
+            }
+            m_bvhUniformCluster[task.nodeIdx] = allSame ? static_cast<int32_t>(c0) : -1;
+            continue;
+        }
+
+        m_bvhInternalOrder.push_back(task.nodeIdx);
+
+        const SoftBVHNode curBox(m_bvhNodes[task.nodeIdx]);
+        const float ex(curBox.maxX - curBox.minX);
+        const float ey(curBox.maxY - curBox.minY);
+        const float ez(curBox.maxZ - curBox.minZ);
+        const int axis(((ex >= ey) && (ex >= ez)) ? 0 : ((ey >= ez) ? 1 : 2));
+        const float minAxis((0 == axis) ? curBox.minX : ((1 == axis) ? curBox.minY : curBox.minZ));
+        const float maxAxis((0 == axis) ? curBox.maxX : ((1 == axis) ? curBox.maxY : curBox.maxZ));
+        const float splitVal(0.5f * (minAxis + maxAxis));
+
+        __m128 vLMin(_mm_set1_ps(posInf));
+        __m128 vLMax(_mm_set1_ps(-posInf));
+        __m128 vRMin(_mm_set1_ps(posInf));
+        __m128 vRMax(_mm_set1_ps(-posInf));
+
+        uint32_t i(task.lo);
+        uint32_t j(task.hi);
+        while (i < j)
+        {
+            const float coord((&bh[i].x)[axis]);
+            if (coord < splitVal)
+            {
+                const __m128 vi(_mm_load_ps(&bh[i].x));
+                vLMin = _mm_min_ps(vLMin, vi);
+                vLMax = _mm_max_ps(vLMax, vi);
+                ++i;
+            }
+            else
+            {
+                --j;
+                const __m128 vi(_mm_load_ps(&bh[i].x));
+                const __m128 vj(_mm_load_ps(&bh[j].x));
+                _mm_store_ps(&bh[j].x, vi);
+                _mm_store_ps(&bh[i].x, vj);
+                vRMin = _mm_min_ps(vRMin, vi);
+                vRMax = _mm_max_ps(vRMax, vi);
+            }
+        }
+
+        uint32_t mid(i);
+        if ((mid == task.lo) || (mid == task.hi) || (sp >= 124))
+        {
+            mid = task.lo + (cnt >> 1u);
+            if (sp < 124)
+            {
+                std::nth_element(bh + task.lo, bh + mid, bh + task.hi,
+                    [axis](const BuildHit &a, const BuildHit &b) -> bool
+                    {
+                        return ((&a.x)[axis] < (&b.x)[axis]);
+                    });
+            }
+            vLMin = _mm_set1_ps(posInf);
+            vLMax = _mm_set1_ps(-posInf);
+            for (uint32_t k = task.lo; k < mid; ++k)
+            {
+                const __m128 vk(_mm_load_ps(&bh[k].x));
+                vLMin = _mm_min_ps(vLMin, vk);
+                vLMax = _mm_max_ps(vLMax, vk);
+            }
+            vRMin = _mm_set1_ps(posInf);
+            vRMax = _mm_set1_ps(-posInf);
+            for (uint32_t k = mid; k < task.hi; ++k)
+            {
+                const __m128 vk(_mm_load_ps(&bh[k].x));
+                vRMin = _mm_min_ps(vRMin, vk);
+                vRMax = _mm_max_ps(vRMax, vk);
+            }
+        }
+
+        alignas(16) float lMinArr[4], lMaxArr[4], rMinArr[4], rMaxArr[4];
+        _mm_store_ps(lMinArr, vLMin);
+        _mm_store_ps(lMaxArr, vLMax);
+        _mm_store_ps(rMinArr, vRMin);
+        _mm_store_ps(rMaxArr, vRMax);
+
+        const uint32_t leftIdx(static_cast<uint32_t>(m_bvhNodes.size()));
+        m_bvhNodes[task.nodeIdx].leftOrStart = leftIdx;
+        m_bvhNodes[task.nodeIdx].count = 0u;
+
+        SoftBVHNode leftNode{lMinArr[0], lMinArr[1], lMinArr[2], 0u, lMaxArr[0], lMaxArr[1], lMaxArr[2], 0u};
+        SoftBVHNode rightNode{rMinArr[0], rMinArr[1], rMinArr[2], 0u, rMaxArr[0], rMaxArr[1], rMaxArr[2], 0u};
+        m_bvhNodes.push_back(leftNode);
+        m_bvhNodes.push_back(rightNode);
+        m_bvhUniformCluster.push_back(-1);
+        m_bvhUniformCluster.push_back(-1);
+
+        if ((mid - task.lo) > (task.hi - mid))
+        {
+            stack[sp++] = BuildTask{leftIdx, task.lo, mid};
+            stack[sp++] = BuildTask{leftIdx + 1u, mid, task.hi};
+        }
+        else
+        {
+            stack[sp++] = BuildTask{leftIdx + 1u, mid, task.hi};
+            stack[sp++] = BuildTask{leftIdx, task.lo, mid};
+        }
+    }
+
+    int32_t *const uClu(m_bvhUniformCluster.data());
+    const SoftBVHNode *const nodes(m_bvhNodes.data());
+    for (size_t idx = m_bvhInternalOrder.size(); idx > 0u; --idx)
+    {
+        const uint32_t nodeIdx(m_bvhInternalOrder[idx - 1u]);
+        const uint32_t leftIdx(nodes[nodeIdx].leftOrStart);
+        const int32_t cL(uClu[leftIdx]);
+        const int32_t cR(uClu[leftIdx + 1u]);
+        uClu[nodeIdx] = ((cL >= 0) && (cL == cR)) ? cL : -1;
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -234,13 +404,15 @@ StatusCode SoftClusterMergingAlgorithm::Run()
     m_hitToOrigCluster.reserve(totalRelevantHits);
     m_hitPseudoLayer.clear();
     m_hitPseudoLayer.reserve(totalRelevantHits);
-    m_hitNodes.clear();
-    m_hitNodes.reserve(totalTreeHits);
-    m_hitsKdTree3D.clear();
+    m_buildHits.clear();
+    m_buildHits.reserve(totalTreeHits);
 
-    std::array<float, 3> minpos{ {0.f, 0.f, 0.f} }, maxpos{ {0.f, 0.f, 0.f} };
-    std::array<float, 3> parentMin{ {0.f, 0.f, 0.f} }, parentMax{ {0.f, 0.f, 0.f} };
-    std::array<float, 3> softCandMin{ {0.f, 0.f, 0.f} }, softCandMax{ {0.f, 0.f, 0.f} };
+    float minpos[3] = {0.f, 0.f, 0.f};
+    float maxpos[3] = {0.f, 0.f, 0.f};
+    float parentMin[3] = {0.f, 0.f, 0.f};
+    float parentMax[3] = {0.f, 0.f, 0.f};
+    float softCandMin[3] = {0.f, 0.f, 0.f};
+    float softCandMax[3] = {0.f, 0.f, 0.f};
     bool anyParentHit(false);
     bool anySoftCandHit(false);
     uint32_t nInsertedTreeNodes(0u);
@@ -276,7 +448,7 @@ StatusCode SoftClusterMergingAlgorithm::Run()
 
                 const CartesianVector &pos(pCaloHit->GetPositionVector());
                 const float px(pos.GetX()), py(pos.GetY()), pz(pos.GetZ());
-                m_hitNodes.emplace_back(hitIdx, px, py, pz);
+                m_buildHits.push_back(BuildHit{px, py, pz, hitIdx});
 
                 if (0u == nInsertedTreeNodes)
                 {
@@ -367,12 +539,13 @@ StatusCode SoftClusterMergingAlgorithm::Run()
         m_softGridTmp.assign(nPlane, 0ull);
         m_softGridDilated.assign(nPlane, 0ull);
 
+        const BuildHit *const bh(m_buildHits.data());
         for (uint32_t hi = 0u; hi < nSoftCandHits; ++hi)
         {
-            const HitIndexKDNode3D &nd(m_hitNodes[hi]);
-            int ix(static_cast<int>((nd.dims[0] - gridOrigX) * invGridCell));
-            int iy(static_cast<int>((nd.dims[1] - gridOrigY) * invGridCell));
-            int iz(static_cast<int>((nd.dims[2] - gridOrigZ) * invGridCell));
+            const BuildHit &nd(bh[hi]);
+            int ix(static_cast<int>((nd.x - gridOrigX) * invGridCell));
+            int iy(static_cast<int>((nd.y - gridOrigY) * invGridCell));
+            int iz(static_cast<int>((nd.z - gridOrigZ) * invGridCell));
             if (ix < 0) ix = 0; else if (ix >= gridNx) ix = gridNx - 1;
             if (iy < 0) iy = 0; else if (iy >= gridNy) iy = gridNy - 1;
             if (iz < 0) iz = 0; else if (iz >= gridNz) iz = gridNz - 1;
@@ -448,7 +621,7 @@ StatusCode SoftClusterMergingAlgorithm::Run()
                 m_allHits.push_back(pCaloHit);
                 m_hitToOrigCluster.push_back(c);
                 m_hitPseudoLayer.push_back(layerNum);
-                m_hitNodes.emplace_back(hitIdx, px, py, pz);
+                m_buildHits.push_back(BuildHit{px, py, pz, hitIdx});
 
                 if (px < minpos[0]) minpos[0] = px;
                 if (py < minpos[1]) minpos[1] = py;
@@ -488,12 +661,43 @@ StatusCode SoftClusterMergingAlgorithm::Run()
         return STATUS_CODE_SUCCESS;
     }
 
-    // Note: m_hitsKdTree3D.build() permutes m_hitNodes in place
-    const bool useKdTree((nInsertedTreeNodes > 96u) && ((static_cast<size_t>(nSoftCandHits) * static_cast<size_t>(nInsertedTreeNodes)) > 2048u));
-    if (useKdTree)
+    const bool useBvh((nInsertedTreeNodes > 160u) && ((static_cast<size_t>(nSoftCandHits) * static_cast<size_t>(nInsertedTreeNodes)) > 4096u));
+    if (useBvh)
+        this->BuildBVH(nInsertedTreeNodes, minpos, maxpos);
+
+    const size_t paddedTreeSize(static_cast<size_t>(nInsertedTreeNodes) + 8u);
+    m_bvhX.resize(paddedTreeSize);
+    m_bvhY.resize(paddedTreeSize);
+    m_bvhZ.resize(paddedTreeSize);
+    m_bvhHitIdx.resize(paddedTreeSize);
+    m_bvhOrigCluster.resize(paddedTreeSize);
+
     {
-        const KDTreeCube hitsBoundingRegion3D(minpos[0], maxpos[0], minpos[1], maxpos[1], minpos[2], maxpos[2]);
-        m_hitsKdTree3D.build(m_hitNodes, hitsBoundingRegion3D);
+        const BuildHit *const bh(m_buildHits.data());
+        const uint32_t *const origMap(m_hitToOrigCluster.data());
+        float *const bx(m_bvhX.data());
+        float *const by(m_bvhY.data());
+        float *const bz(m_bvhZ.data());
+        uint32_t *const bHit(m_bvhHitIdx.data());
+        uint32_t *const bClu(m_bvhOrigCluster.data());
+
+        for (uint32_t k = 0u; k < nInsertedTreeNodes; ++k)
+        {
+            const uint32_t hIdx(bh[k].hitIdx);
+            bx[k] = bh[k].x;
+            by[k] = bh[k].y;
+            bz[k] = bh[k].z;
+            bHit[k] = hIdx;
+            bClu[k] = origMap[hIdx];
+        }
+        for (uint32_t k = nInsertedTreeNodes; k < nInsertedTreeNodes + 8u; ++k)
+        {
+            bx[k] = 1.e30f;
+            by[k] = 1.e30f;
+            bz[k] = 1.e30f;
+            bHit[k] = 0u;
+            bClu[k] = 0u;
+        }
     }
 
     m_firstSearchRadius.assign(m_allHits.size(), -1.f);
@@ -502,6 +706,25 @@ StatusCode SoftClusterMergingAlgorithm::Run()
     for (unsigned int i = 0; i < 16u; ++i)
         isFineGranularity[i] = -1;
     const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
+
+    const float *const bvhX(m_bvhX.data());
+    const float *const bvhY(m_bvhY.data());
+    const float *const bvhZ(m_bvhZ.data());
+    const uint32_t *const bvhHitIdx(m_bvhHitIdx.data());
+    const uint32_t *const bvhOrigCluster(m_bvhOrigCluster.data());
+    const SoftBVHNode *const bvhNodes(useBvh ? m_bvhNodes.data() : nullptr);
+    const int32_t *const bvhUniformCluster(useBvh ? m_bvhUniformCluster.data() : nullptr);
+
+    struct QueryFrame
+    {
+        uint32_t    nodeIdx;
+        uint32_t    fullInCube;
+        int32_t     knownParent;
+        float       distSq;
+    };
+    QueryFrame qStack[128];
+    const __m128 vZero4(_mm_setzero_ps());
+    const __m256i vAllOnes256(_mm256_set1_epi32(-1));
 
     for (unsigned int index = 0; index < nClusters; ++index)
     {
@@ -535,10 +758,209 @@ StatusCode SoftClusterMergingAlgorithm::Run()
         float bestParentClusterEnergy(0.f);
         float minDistanceSquared(std::numeric_limits<float>::max());
         float currentMaxDist2Limit(maxAcceptDistSq);
+        float curLimitRadiusSlack(maxAcceptDistWithSlack * 1.0002f + 1e-2f);
+        bool limitShrank(false);
 
         const std::vector<uint32_t> &daughterHitIndices(m_clusterHitIndices[index]);
+        const size_t diEnd(daughterHitIndices.size());
+        if (0u == diEnd)
+            continue;
 
-        for (size_t di = 0, diEnd = daughterHitIndices.size(); di < diEnd; ++di)
+        const __m256i vIndex(_mm256_set1_epi32(static_cast<int32_t>(index)));
+        bool useGatheredLeaves(false);
+
+        if (useBvh && (diEnd >= 2u))
+        {
+            int32_t rootKnownParent(-1);
+            const int32_t rootU(bvhUniformCluster[0]);
+            if (rootU >= 0)
+            {
+                const uint32_t uRoot(this->FindRootCluster(static_cast<uint32_t>(rootU)));
+                if ((uRoot == index) || (0u == m_canBeParent[uRoot]))
+                {
+                    for (size_t di = 0u; di < diEnd; ++di)
+                    {
+                        const uint32_t hitIdxI(daughterHitIndices[di]);
+                        if (m_firstSearchRadius[hitIdxI] < 0.f)
+                            m_firstSearchRadius[hitIdxI] = searchDistance;
+                    }
+                    continue;
+                }
+                rootKnownParent = static_cast<int32_t>(uRoot);
+            }
+
+            float dMinX(std::numeric_limits<float>::max()), dMinY(dMinX), dMinZ(dMinX);
+            float dMaxX(-dMinX), dMaxY(-dMinX), dMaxZ(-dMinX);
+            float maxHitSearchDist(0.f);
+            for (size_t di = 0u; di < diEnd; ++di)
+            {
+                const uint32_t hitIdxI(daughterHitIndices[di]);
+                float hRad(m_firstSearchRadius[hitIdxI]);
+                if (hRad < 0.f)
+                {
+                    hRad = searchDistance;
+                    m_firstSearchRadius[hitIdxI] = searchDistance;
+                }
+                if (hRad > maxHitSearchDist)
+                    maxHitSearchDist = hRad;
+
+                const CartesianVector &posI(m_allHits[hitIdxI]->GetPositionVector());
+                const float px(posI.GetX()), py(posI.GetY()), pz(posI.GetZ());
+                if (px < dMinX) dMinX = px;
+                if (px > dMaxX) dMaxX = px;
+                if (py < dMinY) dMinY = py;
+                if (py > dMaxY) dMaxY = py;
+                if (pz < dMinZ) dMinZ = pz;
+                if (pz > dMaxZ) dMaxZ = pz;
+            }
+
+            const float gatherHalf(std::min(maxHitSearchDist, curLimitRadiusSlack));
+            const __m128 vDMin4(_mm_setr_ps(dMinX, dMinY, dMinZ, 0.f));
+            const __m128 vDMax4(_mm_setr_ps(dMaxX, dMaxY, dMaxZ, 0.f));
+            const __m128 vGLo4(_mm_setr_ps(dMinX - gatherHalf, dMinY - gatherHalf, dMinZ - gatherHalf, 0.f));
+            const __m128 vGHi4(_mm_setr_ps(dMaxX + gatherHalf, dMaxY + gatherHalf, dMaxZ + gatherHalf, 0.f));
+            const __m128 vDCen4(_mm_setr_ps(0.5f * (dMinX + dMaxX), 0.5f * (dMinY + dMaxY), 0.5f * (dMinZ + dMaxZ), 0.f));
+            const __m128 vHalf4(_mm_set1_ps(0.5f));
+            const float gatherDistSqLimit(maxAcceptDistSq * 1.0001f + 1.e-3f);
+
+            const SoftBVHNode &root(bvhNodes[0]);
+            const __m128 rMin4(_mm_loadu_ps(&root.minX));
+            const __m128 rMax4(_mm_loadu_ps(&root.maxX));
+            if (0x7 != (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMax4, vGLo4), _mm_cmple_ps(rMin4, vGHi4))) & 0x7))
+                continue;
+
+            const __m128 rSep(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(rMin4, vDMax4), _mm_sub_ps(vDMin4, rMax4))));
+            const __m128 rSep2(_mm_mul_ps(rSep, rSep));
+            const float rootBoxDistSq((_mm_cvtss_f32(rSep2) + _mm_cvtss_f32(_mm_shuffle_ps(rSep2, rSep2, 1))) +
+                                      _mm_cvtss_f32(_mm_movehl_ps(rSep2, rSep2)));
+            if (rootBoxDistSq > gatherDistSqLimit)
+                continue;
+
+            m_candLeaves.clear();
+            bool gatherOverflow(false);
+            const uint32_t rootFG((0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMin4, vGLo4), _mm_cmple_ps(rMax4, vGHi4))) & 0x7)) ? 1u : 0u);
+            int sp(0);
+            qStack[sp++] = QueryFrame{0u, rootFG, rootKnownParent, rootBoxDistSq};
+
+            while (sp > 0)
+            {
+                const QueryFrame cur(qStack[--sp]);
+                const SoftBVHNode &nd(bvhNodes[cur.nodeIdx]);
+                if (nd.count > 0u)
+                {
+                    if (m_candLeaves.size() >= 48u)
+                    {
+                        gatherOverflow = true;
+                        break;
+                    }
+                    const __m128 lMin4(_mm_loadu_ps(&nd.minX));
+                    const __m128 lMax4(_mm_loadu_ps(&nd.maxX));
+                    const __m128 lCen(_mm_mul_ps(vHalf4, _mm_add_ps(lMin4, lMax4)));
+                    const __m128 dc(_mm_sub_ps(lCen, vDCen4));
+                    const __m128 dc2(_mm_mul_ps(dc, dc));
+                    const float cDistSq((_mm_cvtss_f32(dc2) + _mm_cvtss_f32(_mm_shuffle_ps(dc2, dc2, 1))) +
+                                        _mm_cvtss_f32(_mm_movehl_ps(dc2, dc2)));
+                    m_candLeaves.push_back(CandLeaf{cur.nodeIdx, cur.knownParent, cDistSq});
+                    continue;
+                }
+
+                const uint32_t leftIdx(nd.leftOrStart);
+                const uint32_t rightIdx(leftIdx + 1u);
+
+                int32_t kpL(cur.knownParent);
+                bool passL(true);
+                if (kpL < 0)
+                {
+                    const int32_t uL(bvhUniformCluster[leftIdx]);
+                    if (uL >= 0)
+                    {
+                        const uint32_t uRootL(this->FindRootCluster(static_cast<uint32_t>(uL)));
+                        if ((uRootL == index) || (0u == m_canBeParent[uRootL]))
+                            passL = false;
+                        else
+                            kpL = static_cast<int32_t>(uRootL);
+                    }
+                }
+                uint32_t fgL(cur.fullInCube);
+                if (passL)
+                {
+                    const SoftBVHNode &ln(bvhNodes[leftIdx]);
+                    const __m128 lMin4(_mm_loadu_ps(&ln.minX));
+                    const __m128 lMax4(_mm_loadu_ps(&ln.maxX));
+                    if (0u == fgL)
+                    {
+                        passL = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMax4, vGLo4), _mm_cmple_ps(lMin4, vGHi4))) & 0x7));
+                        if (passL)
+                            fgL = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMin4, vGLo4), _mm_cmple_ps(lMax4, vGHi4))) & 0x7)) ? 1u : 0u;
+                    }
+                    if (passL)
+                    {
+                        const __m128 dL(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(lMin4, vDMax4), _mm_sub_ps(vDMin4, lMax4))));
+                        const __m128 dL2(_mm_mul_ps(dL, dL));
+                        const float dSqL((_mm_cvtss_f32(dL2) + _mm_cvtss_f32(_mm_shuffle_ps(dL2, dL2, 1))) + _mm_cvtss_f32(_mm_movehl_ps(dL2, dL2)));
+                        passL = !(dSqL > gatherDistSqLimit);
+                    }
+                }
+
+                int32_t kpR(cur.knownParent);
+                bool passR(true);
+                if (kpR < 0)
+                {
+                    const int32_t uR(bvhUniformCluster[rightIdx]);
+                    if (uR >= 0)
+                    {
+                        const uint32_t uRootR(this->FindRootCluster(static_cast<uint32_t>(uR)));
+                        if ((uRootR == index) || (0u == m_canBeParent[uRootR]))
+                            passR = false;
+                        else
+                            kpR = static_cast<int32_t>(uRootR);
+                    }
+                }
+                uint32_t fgR(cur.fullInCube);
+                if (passR)
+                {
+                    const SoftBVHNode &rn(bvhNodes[rightIdx]);
+                    const __m128 rMin4c(_mm_loadu_ps(&rn.minX));
+                    const __m128 rMax4c(_mm_loadu_ps(&rn.maxX));
+                    if (0u == fgR)
+                    {
+                        passR = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMax4c, vGLo4), _mm_cmple_ps(rMin4c, vGHi4))) & 0x7));
+                        if (passR)
+                            fgR = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMin4c, vGLo4), _mm_cmple_ps(rMax4c, vGHi4))) & 0x7)) ? 1u : 0u;
+                    }
+                    if (passR)
+                    {
+                        const __m128 dR(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(rMin4c, vDMax4), _mm_sub_ps(vDMin4, rMax4c))));
+                        const __m128 dR2(_mm_mul_ps(dR, dR));
+                        const float dSqR((_mm_cvtss_f32(dR2) + _mm_cvtss_f32(_mm_shuffle_ps(dR2, dR2, 1))) + _mm_cvtss_f32(_mm_movehl_ps(dR2, dR2)));
+                        passR = !(dSqR > gatherDistSqLimit);
+                    }
+                }
+
+                if (passR)
+                    qStack[sp++] = QueryFrame{rightIdx, fgR, kpR, 0.f};
+                if (passL)
+                    qStack[sp++] = QueryFrame{leftIdx, fgL, kpL, 0.f};
+            }
+
+            if (!gatherOverflow)
+            {
+                if (m_candLeaves.empty())
+                    continue;
+
+                useGatheredLeaves = true;
+                if (m_candLeaves.size() > 1u)
+                {
+                    std::sort(m_candLeaves.begin(), m_candLeaves.end(),
+                        [](const CandLeaf &a, const CandLeaf &b) -> bool
+                        {
+                            return (a.centerDistSq < b.centerDistSq);
+                        });
+                }
+            }
+        }
+
+        for (size_t di = 0u; di < diEnd; ++di)
         {
             const uint32_t hitIdxI(daughterHitIndices[di]);
             const CaloHit *const pCaloHitI(m_allHits[hitIdxI]);
@@ -551,69 +973,304 @@ StatusCode SoftClusterMergingAlgorithm::Run()
                 m_firstSearchRadius[hitIdxI] = searchDistance;
             }
 
-            const float tightBoxHalf(std::min(hitSearchDistance, std::sqrt(currentMaxDist2Limit) * 1.0002f + 1e-2f));
-            const float queryPt[3] = { positionVectorI.GetX(), positionVectorI.GetY(), positionVectorI.GetZ() };
+            if (limitShrank)
+            {
+                curLimitRadiusSlack = std::sqrt(currentMaxDist2Limit) * 1.0002f + 1e-2f;
+                limitShrank = false;
+            }
+
+            const float tightBoxHalf(std::min(hitSearchDistance, curLimitRadiusSlack));
+            const float qx(positionVectorI.GetX()), qy(positionVectorI.GetY()), qz(positionVectorI.GetZ());
+            const float loX(qx - tightBoxHalf), hiX(qx + tightBoxHalf);
+            const float loY(qy - tightBoxHalf), hiY(qy + tightBoxHalf);
+            const float loZ(qz - tightBoxHalf), hiZ(qz + tightBoxHalf);
             int32_t bestHitIdxForThisI(-1);
 
-            auto visitNode = [&](const HitIndexKDNode3D &node)
+            const __m256 vQx(_mm256_set1_ps(qx));
+            const __m256 vQy(_mm256_set1_ps(qy));
+            const __m256 vQz(_mm256_set1_ps(qz));
+            const __m256 vLoX(_mm256_set1_ps(loX)), vHiX(_mm256_set1_ps(hiX));
+            const __m256 vLoY(_mm256_set1_ps(loY)), vHiY(_mm256_set1_ps(hiY));
+            const __m256 vLoZ(_mm256_set1_ps(loZ)), vHiZ(_mm256_set1_ps(hiZ));
+            __m256 vLimit(_mm256_set1_ps(currentMaxDist2Limit));
+
+            auto evalLeafRange = [&](const uint32_t start, const uint32_t count, const bool fullInCube, const int32_t knownParentIdx)
             {
-                const float dx(queryPt[0] - node.dims[0]);
-                const float dy(queryPt[1] - node.dims[1]);
-                const float dz(queryPt[2] - node.dims[2]);
-                const float distanceSquared(dx * dx + dy * dy + dz * dz);
-
-                if ((distanceSquared > maxAcceptDistSq) && (distanceSquared > minDistanceSquared))
-                    return;
-
-                const uint32_t hitIdxJ(node.data);
-                const uint32_t parentIdx(this->FindRootCluster(m_hitToOrigCluster[hitIdxJ]));
-
-                if ((parentIdx == index) || (0u == m_canBeParent[parentIdx]))
-                    return;
-
-                const float clusterEnergyJ(m_clusterHadEnergy[parentIdx]);
-
-                if ((distanceSquared < minDistanceSquared) ||
-                    ((distanceSquared == minDistanceSquared) && (clusterEnergyJ > bestParentClusterEnergy)))
+                uint32_t base(start);
+                uint32_t rem(count);
+                while (rem > 0u)
                 {
-                    minDistanceSquared = distanceSquared;
-                    bestParentClusterEnergy = clusterEnergyJ;
-                    bestParentIndex = static_cast<int>(parentIdx);
-                    bestHitIdxForThisI = static_cast<int32_t>(hitIdxJ);
-                    if (distanceSquared < currentMaxDist2Limit)
-                        currentMaxDist2Limit = distanceSquared;
-                }
-                else if ((distanceSquared == minDistanceSquared) &&
-                         (clusterEnergyJ == bestParentClusterEnergy) &&
-                         (bestHitIdxForThisI >= 0) &&
-                         (*m_allHits[hitIdxJ] < *m_allHits[static_cast<size_t>(bestHitIdxForThisI)]))
-                {
-                    bestParentIndex = static_cast<int>(parentIdx);
-                    bestHitIdxForThisI = static_cast<int32_t>(hitIdxJ);
+                    const uint32_t step((rem >= 8u) ? 8u : rem);
+                    const uint32_t validMask((8u == step) ? 0xFFu : ((1u << step) - 1u));
+
+                    const __m256 hx(_mm256_loadu_ps(bvhX + base));
+                    const __m256 hy(_mm256_loadu_ps(bvhY + base));
+                    const __m256 hz(_mm256_loadu_ps(bvhZ + base));
+
+                    const __m256 dx(_mm256_sub_ps(vQx, hx));
+                    const __m256 dy(_mm256_sub_ps(vQy, hy));
+                    const __m256 dz(_mm256_sub_ps(vQz, hz));
+                    const __m256 d2(_mm256_add_ps(
+                        _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                        _mm256_mul_ps(dz, dz)));
+
+                    __m256 cmp(_mm256_cmp_ps(d2, vLimit, _CMP_LE_OQ));
+                    if (!fullInCube)
+                    {
+                        const __m256 inCube(_mm256_and_ps(
+                            _mm256_and_ps(_mm256_cmp_ps(hx, vLoX, _CMP_GE_OQ), _mm256_cmp_ps(hx, vHiX, _CMP_LE_OQ)),
+                            _mm256_and_ps(
+                                _mm256_and_ps(_mm256_cmp_ps(hy, vLoY, _CMP_GE_OQ), _mm256_cmp_ps(hy, vHiY, _CMP_LE_OQ)),
+                                _mm256_and_ps(_mm256_cmp_ps(hz, vLoZ, _CMP_GE_OQ), _mm256_cmp_ps(hz, vHiZ, _CMP_LE_OQ)))));
+                        cmp = _mm256_and_ps(cmp, inCube);
+                    }
+                    if (knownParentIdx < 0)
+                    {
+                        const __m256i vOrig(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(bvhOrigCluster + base)));
+                        const __m256 notSelf(_mm256_castsi256_ps(_mm256_xor_si256(_mm256_cmpeq_epi32(vOrig, vIndex), vAllOnes256)));
+                        cmp = _mm256_and_ps(cmp, notSelf);
+                    }
+
+                    unsigned int mask(static_cast<unsigned int>(_mm256_movemask_ps(cmp)) & validMask);
+                    if (0u != mask)
+                    {
+                        alignas(32) float d2Arr[8];
+                        _mm256_store_ps(d2Arr, d2);
+                        do
+                        {
+                            const int lane(__builtin_ctz(mask));
+                            mask &= (mask - 1u);
+
+                            const float distanceSquared(d2Arr[lane]);
+                            if ((distanceSquared > maxAcceptDistSq) && (distanceSquared > minDistanceSquared))
+                                continue;
+
+                            const uint32_t posIdx(base + static_cast<uint32_t>(lane));
+                            uint32_t parentIdx;
+                            if (knownParentIdx >= 0)
+                            {
+                                parentIdx = static_cast<uint32_t>(knownParentIdx);
+                            }
+                            else
+                            {
+                                parentIdx = this->FindRootCluster(bvhOrigCluster[posIdx]);
+                                if ((parentIdx == index) || (0u == m_canBeParent[parentIdx]))
+                                    continue;
+                            }
+
+                            const uint32_t hitIdxJ(bvhHitIdx[posIdx]);
+                            const float clusterEnergyJ(m_clusterHadEnergy[parentIdx]);
+
+                            if ((distanceSquared < minDistanceSquared) ||
+                                ((distanceSquared == minDistanceSquared) && (clusterEnergyJ > bestParentClusterEnergy)))
+                            {
+                                minDistanceSquared = distanceSquared;
+                                bestParentClusterEnergy = clusterEnergyJ;
+                                bestParentIndex = static_cast<int>(parentIdx);
+                                bestHitIdxForThisI = static_cast<int32_t>(hitIdxJ);
+                                if (distanceSquared < currentMaxDist2Limit)
+                                {
+                                    currentMaxDist2Limit = distanceSquared;
+                                    vLimit = _mm256_set1_ps(currentMaxDist2Limit);
+                                    limitShrank = true;
+                                }
+                            }
+                            else if ((distanceSquared == minDistanceSquared) &&
+                                     (clusterEnergyJ == bestParentClusterEnergy) &&
+                                     (bestHitIdxForThisI >= 0) &&
+                                     (*m_allHits[hitIdxJ] < *m_allHits[static_cast<size_t>(bestHitIdxForThisI)]))
+                            {
+                                bestParentIndex = static_cast<int>(parentIdx);
+                                bestHitIdxForThisI = static_cast<int32_t>(hitIdxJ);
+                            }
+                        }
+                        while (0u != mask);
+                    }
+
+                    base += step;
+                    rem -= step;
                 }
             };
 
-            if (useKdTree)
+            if (useGatheredLeaves)
             {
-                const KDTreeCube searchRegionHits(build_3d_kd_search_region(positionVectorI, tightBoxHalf, tightBoxHalf, tightBoxHalf));
-                m_hitsKdTree3D.searchRadiusBox(searchRegionHits, queryPt, currentMaxDist2Limit, visitNode);
+                const __m128 vQ4(_mm_setr_ps(qx, qy, qz, 0.f));
+                const __m128 vCubeLo4(_mm_setr_ps(loX, loY, loZ, 0.f));
+                const __m128 vCubeHi4(_mm_setr_ps(hiX, hiY, hiZ, 0.f));
+                const CandLeaf *const leavesPtr(m_candLeaves.data());
+                const size_t nCandLeaves(m_candLeaves.size());
+
+                for (size_t li = 0u; li < nCandLeaves; ++li)
+                {
+                    const CandLeaf &cl(leavesPtr[li]);
+                    const SoftBVHNode &ln(bvhNodes[cl.nodeIdx]);
+                    const __m128 lMin4(_mm_loadu_ps(&ln.minX));
+                    const __m128 lMax4(_mm_loadu_ps(&ln.maxX));
+                    if (0x7 != (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMax4, vCubeLo4), _mm_cmple_ps(lMin4, vCubeHi4))) & 0x7))
+                        continue;
+
+                    const __m128 dL(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(lMin4, vQ4), _mm_sub_ps(vQ4, lMax4))));
+                    const __m128 dL2(_mm_mul_ps(dL, dL));
+                    const float dSqL((_mm_cvtss_f32(dL2) + _mm_cvtss_f32(_mm_shuffle_ps(dL2, dL2, 1))) + _mm_cvtss_f32(_mm_movehl_ps(dL2, dL2)));
+                    if (dSqL > (currentMaxDist2Limit * 1.0001f + 1.e-3f))
+                        continue;
+
+                    const bool fc(0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMin4, vCubeLo4), _mm_cmple_ps(lMax4, vCubeHi4))) & 0x7));
+                    evalLeafRange(ln.leftOrStart, ln.count, fc, cl.knownParent);
+                }
+            }
+            else if (useBvh)
+            {
+                int32_t rootKnownParent(-1);
+                const int32_t rootU(bvhUniformCluster[0]);
+                if (rootU >= 0)
+                {
+                    const uint32_t uRoot(this->FindRootCluster(static_cast<uint32_t>(rootU)));
+                    if ((uRoot == index) || (0u == m_canBeParent[uRoot]))
+                        continue;
+                    rootKnownParent = static_cast<int32_t>(uRoot);
+                }
+
+                const __m128 vQ4(_mm_setr_ps(qx, qy, qz, 0.f));
+                const __m128 vCubeLo4(_mm_setr_ps(loX, loY, loZ, 0.f));
+                const __m128 vCubeHi4(_mm_setr_ps(hiX, hiY, hiZ, 0.f));
+
+                const SoftBVHNode &root(bvhNodes[0]);
+                const __m128 rMin4(_mm_loadu_ps(&root.minX));
+                const __m128 rMax4(_mm_loadu_ps(&root.maxX));
+                const int rootInterMask(_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMax4, vCubeLo4), _mm_cmple_ps(rMin4, vCubeHi4))));
+                if (0x7 == (rootInterMask & 0x7))
+                {
+                    const __m128 rd(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(rMin4, vQ4), _mm_sub_ps(vQ4, rMax4))));
+                    const __m128 rd2(_mm_mul_ps(rd, rd));
+                    const float rootDistSq((_mm_cvtss_f32(rd2) + _mm_cvtss_f32(_mm_shuffle_ps(rd2, rd2, 1))) +
+                                           _mm_cvtss_f32(_mm_movehl_ps(rd2, rd2)));
+
+                    if (!(rootDistSq > (currentMaxDist2Limit * 1.0001f + 1e-3f)))
+                    {
+                        const uint32_t rootFC((0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMin4, vCubeLo4), _mm_cmple_ps(rMax4, vCubeHi4))) & 0x7)) ? 1u : 0u);
+                        int sp(0);
+                        qStack[sp++] = QueryFrame{0u, rootFC, rootKnownParent, rootDistSq};
+
+                        while (sp > 0)
+                        {
+                            const QueryFrame cur(qStack[--sp]);
+                            if (cur.distSq > (currentMaxDist2Limit * 1.0001f + 1e-3f))
+                                continue;
+
+                            const SoftBVHNode &nd(bvhNodes[cur.nodeIdx]);
+                            if (nd.count > 0u)
+                            {
+                                evalLeafRange(nd.leftOrStart, nd.count, 0u != cur.fullInCube, cur.knownParent);
+                                continue;
+                            }
+
+                            const float limitWithSlack(currentMaxDist2Limit * 1.0001f + 1e-3f);
+                            const uint32_t leftIdx(nd.leftOrStart);
+                            const uint32_t rightIdx(leftIdx + 1u);
+
+                            int32_t kpL(cur.knownParent);
+                            bool passL(true);
+                            if (kpL < 0)
+                            {
+                                const int32_t uL(bvhUniformCluster[leftIdx]);
+                                if (uL >= 0)
+                                {
+                                    const uint32_t uRootL(this->FindRootCluster(static_cast<uint32_t>(uL)));
+                                    if ((uRootL == index) || (0u == m_canBeParent[uRootL]))
+                                        passL = false;
+                                    else
+                                        kpL = static_cast<int32_t>(uRootL);
+                                }
+                            }
+
+                            uint32_t fcL(cur.fullInCube);
+                            float dSqL(0.f);
+                            if (passL)
+                            {
+                                const SoftBVHNode &ln(bvhNodes[leftIdx]);
+                                const __m128 lMin4(_mm_loadu_ps(&ln.minX));
+                                const __m128 lMax4(_mm_loadu_ps(&ln.maxX));
+                                if (0u == fcL)
+                                {
+                                    passL = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMax4, vCubeLo4), _mm_cmple_ps(lMin4, vCubeHi4))) & 0x7));
+                                    if (passL)
+                                        fcL = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(lMin4, vCubeLo4), _mm_cmple_ps(lMax4, vCubeHi4))) & 0x7)) ? 1u : 0u;
+                                }
+                                if (passL)
+                                {
+                                    const __m128 dL(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(lMin4, vQ4), _mm_sub_ps(vQ4, lMax4))));
+                                    const __m128 dL2(_mm_mul_ps(dL, dL));
+                                    dSqL = (_mm_cvtss_f32(dL2) + _mm_cvtss_f32(_mm_shuffle_ps(dL2, dL2, 1))) + _mm_cvtss_f32(_mm_movehl_ps(dL2, dL2));
+                                    passL = !(dSqL > limitWithSlack);
+                                }
+                            }
+
+                            int32_t kpR(cur.knownParent);
+                            bool passR(true);
+                            if (kpR < 0)
+                            {
+                                const int32_t uR(bvhUniformCluster[rightIdx]);
+                                if (uR >= 0)
+                                {
+                                    const uint32_t uRootR(this->FindRootCluster(static_cast<uint32_t>(uR)));
+                                    if ((uRootR == index) || (0u == m_canBeParent[uRootR]))
+                                        passR = false;
+                                    else
+                                        kpR = static_cast<int32_t>(uRootR);
+                                }
+                            }
+
+                            uint32_t fcR(cur.fullInCube);
+                            float dSqR(0.f);
+                            if (passR)
+                            {
+                                const SoftBVHNode &rn(bvhNodes[rightIdx]);
+                                const __m128 rMin4c(_mm_loadu_ps(&rn.minX));
+                                const __m128 rMax4c(_mm_loadu_ps(&rn.maxX));
+                                if (0u == fcR)
+                                {
+                                    passR = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMax4c, vCubeLo4), _mm_cmple_ps(rMin4c, vCubeHi4))) & 0x7));
+                                    if (passR)
+                                        fcR = (0x7 == (_mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(rMin4c, vCubeLo4), _mm_cmple_ps(rMax4c, vCubeHi4))) & 0x7)) ? 1u : 0u;
+                                }
+                                if (passR)
+                                {
+                                    const __m128 dR(_mm_max_ps(vZero4, _mm_max_ps(_mm_sub_ps(rMin4c, vQ4), _mm_sub_ps(vQ4, rMax4c))));
+                                    const __m128 dR2(_mm_mul_ps(dR, dR));
+                                    dSqR = (_mm_cvtss_f32(dR2) + _mm_cvtss_f32(_mm_shuffle_ps(dR2, dR2, 1))) + _mm_cvtss_f32(_mm_movehl_ps(dR2, dR2));
+                                    passR = !(dSqR > limitWithSlack);
+                                }
+                            }
+
+                            if (passL && passR)
+                            {
+                                if (dSqL < dSqR)
+                                {
+                                    qStack[sp++] = QueryFrame{rightIdx, fcR, kpR, dSqR};
+                                    qStack[sp++] = QueryFrame{leftIdx, fcL, kpL, dSqL};
+                                }
+                                else
+                                {
+                                    qStack[sp++] = QueryFrame{leftIdx, fcL, kpL, dSqL};
+                                    qStack[sp++] = QueryFrame{rightIdx, fcR, kpR, dSqR};
+                                }
+                            }
+                            else if (passL)
+                            {
+                                qStack[sp++] = QueryFrame{leftIdx, fcL, kpL, dSqL};
+                            }
+                            else if (passR)
+                            {
+                                qStack[sp++] = QueryFrame{rightIdx, fcR, kpR, dSqR};
+                            }
+                        }
+                    }
+                }
             }
             else
             {
-                const float loX(queryPt[0] - tightBoxHalf), hiX(queryPt[0] + tightBoxHalf);
-                const float loY(queryPt[1] - tightBoxHalf), hiY(queryPt[1] + tightBoxHalf);
-                const float loZ(queryPt[2] - tightBoxHalf), hiZ(queryPt[2] + tightBoxHalf);
-                const HitIndexKDNode3D *const nodes(m_hitNodes.data());
-                for (uint32_t ni = 0u; ni < nInsertedTreeNodes; ++ni)
-                {
-                    const HitIndexKDNode3D &nd(nodes[ni]);
-                    if ((nd.dims[0] >= loX) && (nd.dims[0] <= hiX) &&
-                        (nd.dims[1] >= loY) && (nd.dims[1] <= hiY) &&
-                        (nd.dims[2] >= loZ) && (nd.dims[2] <= hiZ))
-                    {
-                        visitNode(nd);
-                    }
-                }
+                evalLeafRange(0u, nInsertedTreeNodes, false, -1);
             }
         }
 
@@ -664,7 +1321,6 @@ StatusCode SoftClusterMergingAlgorithm::Run()
         }
     }
 
-    m_hitsKdTree3D.clear();
     return STATUS_CODE_SUCCESS;
 }
 

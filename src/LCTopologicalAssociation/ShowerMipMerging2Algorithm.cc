@@ -56,41 +56,94 @@ StatusCode ShowerMipMerging2Algorithm::Run()
         return STATUS_CODE_SUCCESS;
     }
 
-    ClusterVector clusterVector;
-    clusterVector.reserve(pClusterList->size());
+    m_clusterVector.clear();
+    if (m_clusterVector.capacity() < pClusterList->size())
+        m_clusterVector.reserve(pClusterList->size());
+
     for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
     {
         if (ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms))
-            clusterVector.push_back(*iter);
+            m_clusterVector.push_back(*iter);
     }
 
-    const size_t nClusters(clusterVector.size());
+    const size_t nClusters(m_clusterVector.size());
     if (nClusters < 2u)
         return STATUS_CODE_SUCCESS;
 
-    std::sort(clusterVector.begin(), clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
+    std::sort(m_clusterVector.begin(), m_clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
 
-    std::vector<unsigned int> innerLayers(nClusters, 0u);
-    std::vector<unsigned int> outerLayers(nClusters, 0u);
+    m_innerLayers.resize(nClusters);
+    m_outerLayers.resize(nClusters);
+    if (m_innerCentroids.size() < nClusters)
+        m_innerCentroids.resize(nClusters, CartesianVector(0.f, 0.f, 0.f));
+    m_innerCentroidValid.assign(nClusters, 0u);
+    m_innerFine.assign(nClusters, -1);
+
     for (size_t k = 0; k < nClusters; ++k)
     {
-        innerLayers[k] = clusterVector[k]->GetInnerPseudoLayer();
-        outerLayers[k] = clusterVector[k]->GetOuterPseudoLayer();
+        m_innerLayers[k] = m_clusterVector[k]->GetInnerPseudoLayer();
+        m_outerLayers[k] = m_clusterVector[k]->GetOuterPseudoLayer();
     }
+
+    auto ensureInnerCentroid = [&](const size_t idx) -> const CartesianVector &
+    {
+        if (0u == m_innerCentroidValid[idx])
+        {
+            m_innerCentroids[idx] = m_clusterVector[idx]->GetCentroid(m_innerLayers[idx]);
+            m_innerCentroidValid[idx] = 1u;
+        }
+        return m_innerCentroids[idx];
+    };
 
     const float maxCentSlack(m_maxCentroidDifference * 1.0001f + 1e-2f);
     const float maxCentSlackSq(maxCentSlack * maxCentSlack);
+    const float maxPerpCut(std::max(m_perpendicularDistanceCutFine, m_perpendicularDistanceCutCoarse));
+    const float maxPerpSlack(maxPerpCut * 1.0001f + 1e-2f);
+    const float maxPerpSlackSq(maxPerpSlack * maxPerpSlack);
+
     const GeometryManager *const pGeometry(PandoraContentApi::GetGeometry(*this));
     bool innerOrderPreserved(true);
 
     size_t i(0u);
     while (i < nClusters)
     {
-        const Cluster *const pParentCluster(clusterVector[i]);
+        const Cluster *const pParentCluster(m_clusterVector[i]);
 
         if ((NULL == pParentCluster) ||
             (pParentCluster->GetNCaloHits() < m_minHitsInCluster) ||
             (pParentCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInCluster))
+        {
+            ++i;
+            continue;
+        }
+
+        const unsigned int parentOuterLayer(m_outerLayers[i]);
+        const CartesianVector parentOuterCentroid(pParentCluster->GetCentroid(parentOuterLayer));
+
+        const size_t jStart(innerOrderPreserved ?
+            static_cast<size_t>(std::upper_bound(m_innerLayers.begin(), m_innerLayers.end(), parentOuterLayer) - m_innerLayers.begin()) : 0u);
+
+        // Pre-check whether at least one plausible daughter exists before running FitEnd
+        bool anyPlausibleDaughter(false);
+        for (size_t j = jStart; j < nClusters; ++j)
+        {
+            const unsigned int daughterInnerLayer(m_innerLayers[j]);
+            if ((daughterInnerLayer > parentOuterLayer) && ((daughterInnerLayer - parentOuterLayer) > m_maxLayerDifference))
+            {
+                if (innerOrderPreserved || (j > i))
+                    break;
+                continue;
+            }
+            if ((NULL == m_clusterVector[j]) || (i == j) || (daughterInnerLayer <= parentOuterLayer))
+                continue;
+            if ((parentOuterCentroid - ensureInnerCentroid(j)).GetMagnitudeSquared() <= maxCentSlackSq)
+            {
+                anyPlausibleDaughter = true;
+                break;
+            }
+        }
+
+        if (!anyPlausibleDaughter)
         {
             ++i;
             continue;
@@ -109,20 +162,15 @@ StatusCode ShowerMipMerging2Algorithm::Run()
             continue;
         }
 
-        const unsigned int parentOuterLayer(outerLayers[i]);
-        const CartesianVector parentOuterCentroid(pParentCluster->GetCentroid(parentOuterLayer));
         const CartesianVector &fitDir(parentClusterFitResult.GetDirection());
 
         float minPerpendicularDistance(std::numeric_limits<float>::max());
         int bestDaughterIdx(-1);
         float bestDaughterClusterEnergy(std::numeric_limits<float>::max());
 
-        const size_t jStart(innerOrderPreserved ?
-            static_cast<size_t>(std::upper_bound(innerLayers.begin(), innerLayers.end(), parentOuterLayer) - innerLayers.begin()) : 0u);
-
         for (size_t j = jStart; j < nClusters; ++j)
         {
-            const unsigned int daughterInnerLayer(innerLayers[j]);
+            const unsigned int daughterInnerLayer(m_innerLayers[j]);
             if ((daughterInnerLayer > parentOuterLayer) && ((daughterInnerLayer - parentOuterLayer) > m_maxLayerDifference))
             {
                 if (innerOrderPreserved || (j > i))
@@ -130,7 +178,7 @@ StatusCode ShowerMipMerging2Algorithm::Run()
                 continue;
             }
 
-            const Cluster *const pDaughterCluster(clusterVector[j]);
+            const Cluster *const pDaughterCluster(m_clusterVector[j]);
 
             if ((NULL == pDaughterCluster) || (i == j))
                 continue;
@@ -138,22 +186,38 @@ StatusCode ShowerMipMerging2Algorithm::Run()
             if (daughterInnerLayer <= parentOuterLayer)
                 continue;
 
-            const CartesianVector daughterInnerCentroid(pDaughterCluster->GetCentroid(daughterInnerLayer));
-            const CartesianVector centroidDifference(parentOuterCentroid - daughterInnerCentroid);
+            const CartesianVector centroidDifference(parentOuterCentroid - ensureInnerCentroid(j));
+            const float centMagSq(centroidDifference.GetMagnitudeSquared());
 
-            if (centroidDifference.GetMagnitudeSquared() > maxCentSlackSq)
+            if (centMagSq > maxCentSlackSq)
                 continue;
 
-            if (centroidDifference.GetMagnitude() > m_maxCentroidDifference)
+            const CartesianVector parentCrossProduct(fitDir.GetCrossProduct(centroidDifference));
+            const float perpDistSq(parentCrossProduct.GetMagnitudeSquared());
+            if ((centMagSq >= 1.e-4f) && (perpDistSq > maxPerpSlackSq))
+                continue;
+
+            if ((centMagSq >= 1.e-4f) && (m_maxFitDirectionDotProduct < 0.f) && (centroidDifference.GetDotProduct(fitDir) >= 0.f))
+                continue;
+
+            const float centMag(std::sqrt(centMagSq));
+            if (centMag > m_maxCentroidDifference)
                 continue;
 
             if (centroidDifference.GetUnitVector().GetDotProduct(fitDir) > m_maxFitDirectionDotProduct)
                 continue;
 
-            const CartesianVector parentCrossProduct(fitDir.GetCrossProduct(centroidDifference));
-            const float perpendicularDistance(parentCrossProduct.GetMagnitude());
+            if (perpDistSq > maxPerpSlackSq)
+                continue;
 
-            const float perpendicularDistanceCut((pGeometry->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) <= FINE) ?
+            const float perpendicularDistance(std::sqrt(perpDistSq));
+            if (perpendicularDistance > minPerpendicularDistance)
+                continue;
+
+            if (m_innerFine[j] < 0)
+                m_innerFine[j] = (pGeometry->GetHitTypeGranularity(pDaughterCluster->GetInnerLayerHitType()) <= FINE) ? 1 : 0;
+
+            const float perpendicularDistanceCut((0 != m_innerFine[j]) ?
                 m_perpendicularDistanceCutFine : m_perpendicularDistanceCutCoarse);
 
             if (perpendicularDistance > perpendicularDistanceCut)
@@ -172,15 +236,18 @@ StatusCode ShowerMipMerging2Algorithm::Run()
 
         if (bestDaughterIdx >= 0)
         {
-            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, clusterVector[bestDaughterIdx]));
-            clusterVector[bestDaughterIdx] = NULL;
+            const size_t bd(static_cast<size_t>(bestDaughterIdx));
+            PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pParentCluster, m_clusterVector[bd]));
+            m_clusterVector[bd] = NULL;
             const unsigned int newInner(pParentCluster->GetInnerPseudoLayer());
-            if (newInner != innerLayers[i])
+            if (newInner != m_innerLayers[i])
             {
-                innerLayers[i] = newInner;
+                m_innerLayers[i] = newInner;
+                m_innerCentroidValid[i] = 0u;
+                m_innerFine[i] = -1;
                 innerOrderPreserved = false;
             }
-            outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
+            m_outerLayers[i] = pParentCluster->GetOuterPseudoLayer();
             continue;
         }
 

@@ -12,6 +12,8 @@
 
 #include "Helpers/ClusterFitHelper.h"
 
+#include <vector>
+
 namespace lc_content
 {
 
@@ -27,6 +29,19 @@ public:
     BrokenTracksAlgorithm();
 
 private:
+    struct FastBrokenRelation
+    {
+        const pandora::Cluster     *m_pCluster;
+        pandora::ClusterFitResult   m_startFitResult;
+        pandora::ClusterFitResult   m_endFitResult;
+        unsigned int                m_innerLayer;
+        unsigned int                m_outerLayer;
+        pandora::CartesianVector    m_innerCentroid;
+        pandora::CartesianVector    m_outerCentroid;
+        bool                        m_isInnerFine;
+        bool                        m_isDefunct;
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -36,72 +51,26 @@ private:
     class ClusterFitRelation
     {
     public:
-        /**
-         *  @brief  Constructor
-         * 
-         *  @param  pCluster the address of the cluster
-         *  @param  startFitResult the cluster start fit result
-         *  @param  endFitResult the cluster end fit result
-         */
         ClusterFitRelation(const pandora::Cluster *const pCluster, const pandora::ClusterFitResult &startFitResult, const pandora::ClusterFitResult &endFitResult);
-
-        /**
-         *  @brief  Get the address of the cluster
-         * 
-         *  @return The address of the cluster
-         */
         const pandora::Cluster *GetCluster() const;
-
-        /**
-         *  @brief  Get the cluster start fit result
-         * 
-         *  @return The cluster start fit result
-         */
         const pandora::ClusterFitResult &GetStartFitResult() const;
-
-        /**
-         *  @brief  Get the cluster end fit result
-         * 
-         *  @return The cluster end fit result
-         */
         const pandora::ClusterFitResult &GetEndFitResult() const;
-
-        /**
-         *  @brief  Set the cluster start fit result
-         * 
-         *  @param  startFitResult the cluster start fit result
-         */
         void SetStartFitResult(const pandora::ClusterFitResult &startFitResult);
-
-        /**
-         *  @brief  Set the cluster start fit result
-         * 
-         *  @param  endFitResult the cluster end fit result
-         */
         void SetEndFitResult(const pandora::ClusterFitResult &endFitResult);
-
-        /**
-         *  @brief  Whether the cluster fit relation is defunct (the cluster has changed or been deleted and the
-         *          fit result is no longer valid).
-         * 
-         *  @return boolean
-         */
         bool IsDefunct() const;
-
-        /**
-         *  @brief  Set the cluster fit relation as defunct. This should be called when the cluster has changed,
-         *          or if it has been deleted or merged with another cluster.
-         */
         void SetAsDefunct();
 
     private:
-        bool                        m_isDefunct;            ///< Whether the cluster fit relation is defunct
-        const pandora::Cluster     *m_pCluster;             ///< Address of the cluster
-        pandora::ClusterFitResult   m_startFitResult;       ///< The cluster start fit result
-        pandora::ClusterFitResult   m_endFitResult;         ///< The cluster end fit result
+        bool                        m_isDefunct;
+        const pandora::Cluster     *m_pCluster;
+        pandora::ClusterFitResult   m_startFitResult;
+        pandora::ClusterFitResult   m_endFitResult;
     };
 
     typedef std::vector<ClusterFitRelation *> ClusterFitRelationList;
+
+    pandora::ClusterVector              m_clusterVector;
+    std::vector<FastBrokenRelation>     m_relations;
 
     float           m_canMergeMinMipFraction;           ///< The min mip fraction for clusters (flagged as photons) to be merged
 

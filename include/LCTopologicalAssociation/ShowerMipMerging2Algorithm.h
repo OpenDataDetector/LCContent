@@ -10,6 +10,11 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "Objects/CartesianVector.h"
+
+#include <cstdint>
+#include <vector>
+
 namespace lc_content
 {
 
@@ -27,6 +32,13 @@ public:
 private:
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
+
+    pandora::ClusterVector                  m_clusterVector;
+    std::vector<unsigned int>               m_innerLayers;
+    std::vector<unsigned int>               m_outerLayers;
+    std::vector<pandora::CartesianVector>   m_innerCentroids;
+    std::vector<uint8_t>                    m_innerCentroidValid;
+    std::vector<int8_t>                     m_innerFine;
 
     float           m_canMergeMinMipFraction;           ///< The min mip fraction for clusters (flagged as photons) to be merged
     float           m_canMergeMaxRms;                   ///< The max all hit fit rms for clusters (flagged as photons) to be merged

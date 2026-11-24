@@ -40,51 +40,106 @@ public:
     ~CaloHitPreparationAlgorithm();
 
 private:
-    struct LayerHitEntry
+    struct HitProps
     {
-        float                   x;
-        float                   y;
-        float                   z;
+        const pandora::CaloHit *pCaloHit;
         float                   posMagSq;
         float                   cellScale;
         float                   mipEnergy;
-        int16_t                 gx;
-        int16_t                 gy;
-        int16_t                 gz;
         uint8_t                 isBarrel;
         uint8_t                 isMuon;
         uint8_t                 isDigital;
         uint8_t                 isFine;
-        int32_t                 nextInBucket;
-        const pandora::CaloHit *pCaloHit;
+    };
+
+    struct RawInputHit
+    {
+        float       x;
+        float       y;
+        float       z;
+        uint32_t    pseudoLayer;
+        HitProps    props;
+    };
+
+    struct BuildHitScratch
+    {
+        uint32_t    rawIdx;
+        uint32_t    cellId;
+    };
+
+    struct CellInfo
+    {
+        int16_t     gx;
+        int16_t     gy;
+        int16_t     gz;
+        uint16_t    sameNbrCount;
+        uint32_t    start;
+        uint32_t    end;
+        uint32_t    sameNbrOffset;
+    };
+
+    struct CellHashSlot
+    {
+        uint64_t    key;
+        uint32_t    cellId;
+        uint32_t    pad;
+    };
+
+    struct NbrCellSpan
+    {
+        int16_t     gx;
+        int16_t     gy;
+        int16_t     gz;
+        int16_t     pad;
+        uint32_t    start;
+        uint32_t    end;
+    };
+
+    struct AdjLayerNbrCache
+    {
+        NbrCellSpan spans[27];
+        int8_t      count;
     };
 
     struct LayerGrid
     {
-        std::vector<LayerHitEntry>  hits;
-        std::vector<int32_t>        bucketHeads;
-        uint32_t                    hashMask;
-        uint8_t                     kdTreeBuilt;
+        std::vector<float>              hx;
+        std::vector<float>              hy;
+        std::vector<float>              hz;
+        std::vector<HitProps>           props;
+        std::vector<CellInfo>           cells;
+        std::vector<CellHashSlot>       cellHash;
+        mutable std::vector<NbrCellSpan> sameNbrPool;
+        uint32_t                        hashMask;
+        float                           cellSize;
+        float                           invCellSize;
 
-        LayerGrid() : hashMask(0u), kdTreeBuilt(0u) {}
+        LayerGrid() : hashMask(0u), cellSize(100.f), invCellSize(0.01f) {}
+
+        int32_t FindCell(const int16_t gx, const int16_t gy, const int16_t gz) const;
+        void EnsureSameLayerNbrs(const uint32_t cellId) const;
     };
 
     pandora::StatusCode Run();
 
     void InitializeLayerGrids(const unsigned int maxLayer);
-    void EnsureLayerKDTree(const unsigned int layer) const;
 
-    void CalculateCaloHitProperties(const unsigned int pseudoLayer, const uint32_t selfLocalIdx,
-        const LayerHitEntry &hitEntry);
+    void ProcessCellHits(const unsigned int pseudoLayer, const uint32_t cellId);
 
-    template <bool IsSameLayer>
-    unsigned int IsolationCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
+    unsigned int IsolationCountSameLayer(const unsigned int searchLayer, const uint32_t queryCellId, const uint32_t selfLocalIdx,
+        const int16_t gxLo, const int16_t gxHi, const int16_t gyLo, const int16_t gyHi, const int16_t gzLo, const int16_t gzHi,
         const pandora::CartesianVector &positionVector, const float positionMagnitudeSquared,
-        const float isolationCutDistanceSquared, const float searchDistance, const KDTreeCube &searchRegionIso,
+        const float isolationCutDistanceSquared, const KDTreeCube &searchRegionIso,
         const unsigned int maxCountNeeded) const;
 
-    unsigned int MipCountNearbyHits(const unsigned int searchLayer, const uint32_t selfLocalIdx,
-        const LayerHitEntry &hitEntry) const;
+    unsigned int IsolationCountAdjLayer(const unsigned int searchLayer, const int16_t cx0, const int16_t cy0, const int16_t cz0,
+        const int16_t gxLo, const int16_t gxHi, const int16_t gyLo, const int16_t gyHi, const int16_t gzLo, const int16_t gzHi,
+        AdjLayerNbrCache *const pAdjCache, const pandora::CartesianVector &positionVector, const float positionMagnitudeSquared,
+        const float isolationCutDistanceSquared, const KDTreeCube &searchRegionIso,
+        const unsigned int maxCountNeeded) const;
+
+    unsigned int MipCountNearbyHits(const unsigned int searchLayer, const uint32_t queryCellId, const uint32_t selfLocalIdx,
+        const float qx, const float qy, const float qz, const HitProps &hitProps) const;
 
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -105,13 +160,15 @@ private:
     float                               m_isoSearchDistanceFine;
     float                               m_isoSearchDistanceCoarse;
     unsigned int                        m_activeLayers;
-    pandora::CaloHitVector              m_inputHits;
     pandora::CaloHitVector              m_sortedHits;
+    std::vector<RawInputHit>            m_rawHitInfos;
+    std::vector<uint32_t>               m_radixA;
+    std::vector<uint32_t>               m_radixB;
     std::vector<unsigned int>           m_layerCounts;
-    std::vector<pandora::CaloHitVector> m_hitsByLayer;
+    std::vector<std::vector<uint32_t> > m_rawIdxByLayer;
     std::vector<LayerGrid>              m_layerGrids;
-    mutable std::vector<HitKDNode3D>    m_layerNodes;
-    mutable std::vector<HitKDTree3D>    m_layerKdTrees;
+    std::vector<BuildHitScratch>        m_buildScratch;
+    std::vector<uint32_t>               m_cellWriteCursors;
     signed char                         m_isFineGranularity[16];
 };
 

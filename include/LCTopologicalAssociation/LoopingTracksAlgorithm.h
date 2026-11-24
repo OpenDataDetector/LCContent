@@ -12,6 +12,9 @@
 
 #include "Helpers/ClusterFitHelper.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace lc_content
 {
 
@@ -27,6 +30,49 @@ public:
     LoopingTracksAlgorithm();
 
 private:
+    struct FastLoopingRelation
+    {
+        const pandora::Cluster     *m_pCluster;
+        pandora::ClusterFitResult   m_fitResult;
+        unsigned int                m_outerLayer;
+        pandora::CartesianVector    m_outerCentroid;
+        const pandora::CaloHitList *m_pOuterHits;
+        float                       m_outerRadius;
+        float                       m_mipFraction;
+        bool                        m_isFine;
+        bool                        m_isDefunct;
+
+        FastLoopingRelation() :
+            m_pCluster(nullptr),
+            m_outerLayer(0U),
+            m_outerCentroid(0.f, 0.f, 0.f),
+            m_pOuterHits(nullptr),
+            m_outerRadius(0.f),
+            m_mipFraction(0.f),
+            m_isFine(false),
+            m_isDefunct(true)
+        {
+        }
+    };
+
+    struct LoopingFilter
+    {
+        unsigned int    outerLayer;
+        uint8_t         isDefunct;
+    };
+
+    struct LoopBucketItem
+    {
+        uint32_t        jAndFine;
+        float           ox;
+        float           oy;
+        float           oz;
+        float           outerRad;
+        float           dx;
+        float           dy;
+        float           dz;
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
@@ -36,66 +82,28 @@ private:
     class ClusterFitRelation
     {
     public:
-        /**
-         *  @brief  Constructor
-         * 
-         *  @param  pCluster the address of the cluster
-         *  @param  clusterFitResult the cluster fit result
-         */
         ClusterFitRelation(const pandora::Cluster *const pCluster, const pandora::ClusterFitResult &clusterFitResult);
-
-        /**
-         *  @brief  Get the address of the cluster
-         * 
-         *  @return The address of the cluster
-         */
         const pandora::Cluster *GetCluster() const;
-
-        /**
-         *  @brief  Get the cluster fit result
-         * 
-         *  @return The cluster fit result
-         */
         const pandora::ClusterFitResult &GetClusterFitResult() const;
-
-        /**
-         *  @brief  Set the cluster fit result
-         * 
-         *  @param  clusterFitResult the cluster fit result
-         */
         void SetClusterFitResult(const pandora::ClusterFitResult &clusterFitResult);
-
-        /**
-         *  @brief  Whether the cluster fit relation is defunct (the cluster has changed or been deleted and the
-         *          fit result is no longer valid).
-         * 
-         *  @return boolean
-         */
         bool IsDefunct() const;
-
-        /**
-         *  @brief  Set the cluster fit relation as defunct. This should be called when the cluster has changed,
-         *          or if it has been deleted or merged with another cluster.
-         */
         void SetAsDefunct();
 
     private:
-        bool                        m_isDefunct;            ///< Whether the cluster fit relation is defunct
-        const pandora::Cluster     *m_pCluster;             ///< Address of the cluster
-        pandora::ClusterFitResult   m_clusterFitResult;     ///< The cluster fit result
+        bool                        m_isDefunct;
+        const pandora::Cluster     *m_pCluster;
+        pandora::ClusterFitResult   m_clusterFitResult;
     };
 
     typedef std::vector<ClusterFitRelation *> ClusterFitRelationList;
 
-    /**
-     *  @brief  Get the closest distance between hits in the outermost pseudolayer of two clusters
-     * 
-     *  @param  pClusterI address of first cluster
-     *  @param  pClusterJ address of second cluster
-     * 
-     *  @return the closest distance between outer layer hits
-     */
     float GetClosestDistanceBetweenOuterLayerHits(const pandora::Cluster *const pClusterI, const pandora::Cluster *const pClusterJ) const;
+
+    pandora::ClusterVector                      m_clusterVector;
+    std::vector<FastLoopingRelation>            m_relations;
+    std::vector<LoopingFilter>                  m_filters;
+    std::vector<std::vector<LoopBucketItem> >   m_outerLayerBuckets;
+    std::vector<uint32_t>                       m_candJ;
 
     unsigned int    m_nLayersToFit;                     ///< The number of occupied pseudolayers to use in fit to the end of the cluster
     float           m_fitChi2Cut;                       ///< The chi2 cut to apply to fit results

@@ -10,6 +10,11 @@
 
 #include "Pandora/Algorithm.h"
 
+#include "Objects/CartesianVector.h"
+
+#include <cstdint>
+#include <vector>
+
 namespace lc_content
 {
 
@@ -25,18 +30,42 @@ public:
     ShowerMipMerging4Algorithm();
 
 private:
+    struct ParentEntry
+    {
+        uint32_t                    clusterIdx;
+        unsigned int                outerLayer;
+        pandora::CartesianVector    innerCentroid;
+        pandora::CartesianVector    projDir;
+        uint8_t                     projValid;
+    };
+
+    struct DaughterExamInfo
+    {
+        pandora::CartesianVector    examCentre;
+        float                       examRadius;
+        uint32_t                    hitOffset;
+        uint32_t                    hitCount;
+        uint8_t                     valid;
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
-    /**
-     *  @brief  Get the smallest distance between a hit in a cluster and the projected initial direction of a second cluster.
-     * 
-     *  @param  pClusterToProject address of the cluster to project
-     *  @param  pClusterToExamine address of the cluster to examine
-     * 
-     *  @return the smallest distance from the initial projection
-     */
+    void EnsureDaughterExamHits(const size_t idx);
+
     float GetDistanceFromInitialProjection(const pandora::Cluster *const pClusterToProject, const pandora::Cluster *const pClusterToExamine) const;
+
+    pandora::ClusterVector              m_clusterVector;
+    std::vector<unsigned int>           m_innerLayers;
+    std::vector<unsigned int>           m_outerLayers;
+    std::vector<unsigned int>           m_nHitsVec;
+    std::vector<uint8_t>                m_alive;
+    std::vector<ParentEntry>            m_parentEntries;
+    std::vector<int32_t>                m_clusterToParentEntry;
+    std::vector<DaughterExamInfo>       m_examInfos;
+    std::vector<float>                  m_examHx;
+    std::vector<float>                  m_examHy;
+    std::vector<float>                  m_examHz;
 
     float           m_canMergeMinMipFraction;           ///< The min mip fraction for clusters (flagged as photons) to be merged
     float           m_canMergeMaxRms;                   ///< The max all hit fit rms for clusters (flagged as photons) to be merged

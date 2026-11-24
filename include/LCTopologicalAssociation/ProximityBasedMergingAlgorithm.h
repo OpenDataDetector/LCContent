@@ -12,6 +12,7 @@
 
 #include "Objects/CartesianVector.h"
 
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -30,12 +31,6 @@ public:
     ProximityBasedMergingAlgorithm();
 
 private:
-    struct ParentHit
-    {
-        pandora::CartesianVector    pos;
-        pandora::CartesianVector    dir;
-    };
-
     struct ParentLayerBox
     {
         float   minX;
@@ -51,6 +46,7 @@ private:
         unsigned int    innerLayer;
         unsigned int    outerLayer;
         unsigned int    showerStartLayer;
+        float           maxDaughterE;
         uint8_t         active;
         uint8_t         showerStartValid;
         uint8_t         sigmaSafe;
@@ -88,14 +84,16 @@ private:
         uint32_t                    layerBoxBase;
         float                       hadronicEnergy;
         float                       trackEnergySum;
+        float                       sigmaE;
+        float                       chi0Sq;
+        uint8_t                     canMergeState; ///< 0 = unknown, 1 = mergeable, 2 = not mergeable
         bool                        geomValid;
         bool                        sweptValid;
         bool                        sphereValid;
         bool                        showerStartValid;
-        bool                        canMerge;
         bool                        hasTracks;
 
-        ClusterMergeInfo(const pandora::Cluster *const pClu);
+        ClusterMergeInfo(const pandora::Cluster *const pClu, const float hadEnergyRes, const uint8_t initMergeState);
     };
 
     struct SpatialBitsetIndex
@@ -108,6 +106,8 @@ private:
         std::vector<uint64_t>   m_ySlabs;
         std::vector<uint64_t>   m_zSlabs;
         std::vector<uint64_t>   m_layerSlabs;
+        std::vector<uint16_t>   m_layerWordLo;
+        std::vector<uint16_t>   m_layerWordHi;
         std::vector<uint8_t>    m_xLo;
         std::vector<uint8_t>    m_xHi;
         std::vector<uint8_t>    m_yLo;
@@ -116,12 +116,13 @@ private:
         std::vector<uint8_t>    m_zHi;
         std::vector<uint8_t>    m_lLo;
         std::vector<uint8_t>    m_lHi;
+        std::vector<uint8_t>    m_inIndex;
 
         SpatialBitsetIndex() : m_nWords(0u), m_genDistLayers(0u) {}
 
         static inline int SlabUnit(const float u)
         {
-            const int s(static_cast<int>(std::floor((u + 1.04f) * (64.f / 2.08f))));
+            const int s(static_cast<int>(std::floor((u + 1.04f) * (static_cast<float>(N_SLABS) / 2.08f))));
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
@@ -139,6 +140,7 @@ private:
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
+    bool EnsureCanMerge(ClusterMergeInfo &info) const;
     void EnsureParentGeom(ClusterMergeInfo &pInfo, const bool computeUnitBounds);
 
     pandora::StatusCode GetGenericDistanceBetweenClusters(const ClusterMergeInfo &pInfo,
@@ -146,24 +148,37 @@ private:
         const float dHeadMinX, const float dHeadMinY, const float dHeadMinZ,
         const float dHeadMaxX, const float dHeadMaxY, const float dHeadMaxZ,
         const unsigned int minExamLayer, const unsigned int maxExamLayer,
-        const pandora::CartesianVector *const daughterHeadPositions, const uint32_t *const daughterSlotOffsets,
+        const float *const daughterHeadX, const float *const daughterHeadY, const float *const daughterHeadZ,
+        const uint32_t *const daughterSlotOffsets,
         const unsigned int startLayer, const unsigned int endLayer, const float maxGenericDistCutoff, float &distance) const;
 
-    bool IsClusterFragment(const ClusterMergeInfo &bestPInfo, const ClusterMergeInfo &dInfo) const;
-
+    bool IsClusterFragment(const ClusterMergeInfo &bestPInfo, const ClusterMergeInfo &dInfo, float &cachedBField, bool &bFieldValid) const;
+    bool HasContactLayersFast(const ClusterMergeInfo &dInfo, const ClusterMergeInfo &bestPInfo) const;
     bool HasSufficientCloseHits(const ClusterMergeInfo &dInfo, const ClusterMergeInfo &bestPInfo) const;
 
-    pandora::ClusterVector                          m_clusterVector;
-    std::vector<ClusterMergeInfo>                   m_infos;
-    std::vector<ParentLayerFilter>                  m_parentFilters;
-    std::vector<ParentHit>                          m_parentHitPool;
-    std::vector<uint32_t>                           m_parentLayerOffsetsPool;
-    std::vector<ParentLayerBox>                     m_parentLayerBoxPool;
-    SpatialBitsetIndex                              m_spatialIndex;
-    std::vector<pandora::CartesianVector>           m_daughterHeadPositions;
-    std::vector<uint32_t>                           m_daughterSlotOffsets;
-    mutable std::vector<pandora::CartesianVector>   m_daughterScratchPos;
-    mutable std::vector<pandora::CartesianVector>   m_parentCloseScratchPos;
+    pandora::ClusterVector                  m_clusterVector;
+    std::vector<ClusterMergeInfo>           m_infos;
+    std::vector<ParentLayerFilter>          m_parentFilters;
+    uint32_t                                m_pPoolSize;
+    std::vector<float>                      m_pPosX;
+    std::vector<float>                      m_pPosY;
+    std::vector<float>                      m_pPosZ;
+    std::vector<float>                      m_pDirX;
+    std::vector<float>                      m_pDirY;
+    std::vector<float>                      m_pDirZ;
+    std::vector<uint32_t>                   m_parentLayerOffsetsPool;
+    std::vector<ParentLayerBox>             m_parentLayerBoxPool;
+    SpatialBitsetIndex                      m_spatialIndex;
+    std::vector<float>                      m_daughterHeadX;
+    std::vector<float>                      m_daughterHeadY;
+    std::vector<float>                      m_daughterHeadZ;
+    std::vector<uint32_t>                   m_daughterSlotOffsets;
+    mutable std::vector<float>              m_daughterScratchX;
+    mutable std::vector<float>              m_daughterScratchY;
+    mutable std::vector<float>              m_daughterScratchZ;
+    mutable std::vector<float>              m_parentCloseScratchX;
+    mutable std::vector<float>              m_parentCloseScratchY;
+    mutable std::vector<float>              m_parentCloseScratchZ;
 
     std::string     m_trackClusterAssociationAlgName;   ///< The name of the track-cluster association algorithm to run
 

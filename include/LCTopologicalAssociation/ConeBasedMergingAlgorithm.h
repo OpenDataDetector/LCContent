@@ -10,9 +10,11 @@
 
 #include "Pandora/Algorithm.h"
 
-namespace pandora { class ClusterFitResult; }
+#include "Helpers/ClusterFitHelper.h"
 
-//------------------------------------------------------------------------------------------------------------------------------------------
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace lc_content
 {
@@ -29,32 +31,38 @@ public:
     ConeBasedMergingAlgorithm();
 
 private:
+    struct ParentConeEntry
+    {
+        const pandora::Cluster     *pCluster;
+        pandora::ClusterFitResult   mipFitResult;
+        pandora::CartesianVector    innerCentroid;
+        pandora::CartesianVector    coneApex;
+        float                       cosConeAngleWrtRadial;
+        unsigned int                showerStartLayer;
+        uint8_t                     noTracks;
+        uint8_t                     canMerge;
+        uint8_t                     coneReady;
+        uint8_t                     alive;
+    };
+
     pandora::StatusCode Run();
     pandora::StatusCode ReadSettings(const pandora::TiXmlHandle xmlHandle);
 
     typedef std::map<const pandora::Cluster *, const pandora::ClusterFitResult> ClusterFitResultMap;
 
-    /**
-     *  @brief  Prepare clusters for the cone based merging algorithm, applying pre-selection cuts and performing a mip fit
-     *          to candidate parent clusters.
-     * 
-     *  @param  daughterVector to receive the daughter cluster vector
-     *  @param  parentFitResultMap to receive the parent cluster fit result map
-     */
     pandora::StatusCode PrepareClusters(pandora::ClusterVector &daughterVector, ClusterFitResultMap &parentFitResultMap) const;
+    pandora::StatusCode PrepareClustersFast();
 
-    /**
-     *  @brief  Get the fraction of hits in a daughter candidate cluster that are contained in a cluster defined by a mip fit
-     *          to the parent candidate cluster
-     * 
-     *  @param  pParentCluster address of the parent candidate cluster
-     *  @param  pDaughterCluster address of the daughter candidate cluster
-     *  @param  parentMipFitResult the mip fit result for the parent candidate cluster
-     * 
-     *  @return the fraction of the daughter cluster hits contained in the cone
-     */
     float GetFractionInCone(const pandora::Cluster *const pParentCluster, const pandora::Cluster *const pDaughterCluster,
         const pandora::ClusterFitResult &parentMipFitResult) const;
+
+    float GetFractionInConeFast(ParentConeEntry &parentEntry, const size_t daughterIdx,
+        const pandora::Cluster *const pDaughterCluster, const float tanHalfAngle);
+
+    pandora::ClusterVector                                      m_daughterVector;
+    std::vector<std::pair<pandora::CartesianVector, float> >    m_daughterSpheres;
+    std::vector<uint8_t>                                        m_daughterSphereValid;
+    std::vector<ParentConeEntry>                                m_parents;
 
     std::string     m_trackClusterAssociationAlgName;   ///< The name of the track-cluster association algorithm to run
 

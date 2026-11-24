@@ -148,6 +148,8 @@ protected:
     float           m_smallCandidateFractionThresholdLow;                                   ///< Candidate peak to candidate cluster energy fraction
 
 private:
+    struct PfmSharedState;
+
     /**
      *  @brief  Get the photon clusters and neutral clusters from the cluster list, clusters with tracks go to the unusedClusterVec
      * 
@@ -165,7 +167,7 @@ private:
      *  @param  photonClusterVec the photon cluster vector
      */
     pandora::StatusCode MergePhotonFragmentWithPhotons(pandora::ClusterVector &photonClusterVec,
-        std::vector<uint64_t> &photonSeq, uint64_t &nextSeq) const;
+        std::vector<uint64_t> &photonSeq, uint64_t &nextSeq, PfmSharedState &sharedState) const;
 
     /**
      *  @brief  Merge neutral fragments with photons, based on the merge flag
@@ -174,7 +176,7 @@ private:
      *  @param  neutralClusterVec the neutral cluster vector
      */
     pandora::StatusCode MergeNeutralFragmentWithPhotons(pandora::ClusterVector &photonClusterVec, pandora::ClusterVector &neutralClusterVec,
-        std::vector<uint64_t> &photonSeq, std::vector<uint64_t> &neutralSeq, uint64_t &nextSeq) const;
+        std::vector<uint64_t> &photonSeq, std::vector<uint64_t> &neutralSeq, uint64_t &nextSeq, PfmSharedState &sharedState) const;
 
     /**
      *  @brief  Calculate quantities for cluster merging

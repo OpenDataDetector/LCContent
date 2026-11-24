@@ -37,32 +37,59 @@ namespace
 {
     struct CachedTrackHelix
     {
-        Helix   m_helix;
-        float   m_calZ;
-        float   m_phi0Ref;
-        float   m_refZ;
-        float   m_momZ;
-        float   m_charge;
-        float   m_pxy;
-        float   m_radius;
-        float   m_xCentre;
-        float   m_yCentre;
-        bool    m_zeroMomZ;
+        FastClusterGeom::HelixTrackConsts   m_tc;
+        float                               m_calZ;
+        float                               m_momZ;
+        float                               m_pxy;
+        bool                                m_zeroMomZ;
+
+        CachedTrackHelix() :
+            m_calZ(0.f),
+            m_momZ(1.f),
+            m_pxy(0.f),
+            m_zeroMomZ(false)
+        {
+        }
+
+        CachedTrackHelix(const Helix &helix, const float calZ, const float phi0Ref, const float momZ, const float pxy, const bool zeroMomZ) :
+            m_calZ(calZ),
+            m_momZ(momZ),
+            m_pxy(pxy),
+            m_zeroMomZ(zeroMomZ)
+        {
+            m_tc.Init(helix, phi0Ref);
+        }
     };
 
     struct CachedParentTracks
     {
         bool                            m_ready;
         bool                            m_mipReady;
+        unsigned int                    m_nTracks;
         float                           m_trackEnergySum;
         float                           m_mipFraction;
-        std::vector<CachedTrackHelix>   m_tracks;
+        CachedTrackHelix                m_firstTrack;
+        std::vector<CachedTrackHelix>   m_extraTracks;
 
         CachedParentTracks() :
             m_ready(false),
             m_mipReady(false),
+            m_nTracks(0U),
             m_trackEnergySum(0.f),
             m_mipFraction(0.f)
+        {
+        }
+    };
+
+    struct DaughterHelixState
+    {
+        uint8_t                             m_ready;
+        float                               m_innerZ;
+        FastClusterGeom::HelixLayerWindow   m_win;
+
+        DaughterHelixState() :
+            m_ready(0U),
+            m_innerZ(0.f)
         {
         }
     };
@@ -87,7 +114,11 @@ namespace
     {
         enum { N_SLABS = 64 };
 
-        std::vector<int>        m_cid;
+        int                     m_nInit;
+        std::size_t             m_nWords;
+        bool                    m_useGrid;
+        float                   m_pad;
+        std::vector<uint64_t>   m_validBits;
         std::vector<float>      m_minX;
         std::vector<float>      m_maxX;
         std::vector<float>      m_minY;
@@ -102,15 +133,15 @@ namespace
         std::vector<float>      m_dirY;
         std::vector<float>      m_dirZ;
         std::vector<uint8_t>    m_dirUnit;
-        std::size_t             m_nWords;
-        bool                    m_useGrid;
         std::vector<uint64_t>   m_xSlabs;
         std::vector<uint64_t>   m_ySlabs;
         std::vector<uint64_t>   m_zSlabs;
 
         MfrParentSoATable() :
+            m_nInit(0),
             m_nWords(0U),
-            m_useGrid(false)
+            m_useGrid(false),
+            m_pad(0.f)
         {
         }
 
@@ -126,79 +157,45 @@ namespace
             return (s < 0) ? 0 : ((s >= static_cast<int>(N_SLABS)) ? (static_cast<int>(N_SLABS) - 1) : s);
         }
 
-        void Rebuild(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
-            const std::vector<FastClusterGeom> &geoms, const float singleAxisCut)
+        inline void SetEntryInternal(const int q, const FastClusterGeom &g)
         {
-            m_cid.clear();
-            m_minX.clear();
-            m_maxX.clear();
-            m_minY.clear();
-            m_maxY.clear();
-            m_minZ.clear();
-            m_maxZ.clear();
-            m_cx.clear();
-            m_cy.clear();
-            m_cz.clear();
-            m_rad.clear();
-            m_dirX.clear();
-            m_dirY.clear();
-            m_dirZ.clear();
-            m_dirUnit.clear();
-
-            for (int q = 0; q < nInit; ++q)
+            const std::size_t uq(static_cast<std::size_t>(q));
+            m_minX[uq] = g.m_minX;
+            m_maxX[uq] = g.m_maxX;
+            m_minY[uq] = g.m_minY;
+            m_maxY[uq] = g.m_maxY;
+            m_minZ[uq] = g.m_minZ;
+            m_maxZ[uq] = g.m_maxZ;
+            m_cx[uq] = g.m_sphereCentre.GetX();
+            m_cy[uq] = g.m_sphereCentre.GetY();
+            m_cz[uq] = g.m_sphereCentre.GetZ();
+            m_rad[uq] = g.m_sphereRadius;
+            if (g.m_nHits > 0U)
             {
-                if (!alive[q] || !isValidParent[q])
-                    continue;
-
-                const FastClusterGeom &g(geoms[q]);
-                m_cid.push_back(q);
-                m_minX.push_back(g.m_minX);
-                m_maxX.push_back(g.m_maxX);
-                m_minY.push_back(g.m_minY);
-                m_maxY.push_back(g.m_maxY);
-                m_minZ.push_back(g.m_minZ);
-                m_maxZ.push_back(g.m_maxZ);
-                m_cx.push_back(g.m_sphereCentre.GetX());
-                m_cy.push_back(g.m_sphereCentre.GetY());
-                m_cz.push_back(g.m_sphereCentre.GetZ());
-                m_rad.push_back(g.m_sphereRadius);
-                if (g.m_nHits > 0U)
-                {
-                    const CartesianVector &pDir(g.GetInitialDirection());
-                    const float magSq(g.m_initialDirMagSq);
-                    m_dirX.push_back(pDir.GetX());
-                    m_dirY.push_back(pDir.GetY());
-                    m_dirZ.push_back(pDir.GetZ());
-                    m_dirUnit.push_back(((magSq > 0.9998f) && (magSq < 1.0002f)) ? 1U : 0U);
-                }
-                else
-                {
-                    m_dirX.push_back(0.f);
-                    m_dirY.push_back(0.f);
-                    m_dirZ.push_back(0.f);
-                    m_dirUnit.push_back(0U);
-                }
+                const CartesianVector &pDir(g.GetInitialDirection());
+                const float magSq(g.m_initialDirMagSq);
+                m_dirX[uq] = pDir.GetX();
+                m_dirY[uq] = pDir.GetY();
+                m_dirZ[uq] = pDir.GetZ();
+                m_dirUnit[uq] = ((magSq > 0.9998f) && (magSq < 1.0002f)) ? 1U : 0U;
+            }
+            else
+            {
+                m_dirX[uq] = 0.f;
+                m_dirY[uq] = 0.f;
+                m_dirZ[uq] = 0.f;
+                m_dirUnit[uq] = 0U;
             }
 
-            const std::size_t nP(m_cid.size());
-            m_nWords = (nP + 63U) >> 6U;
-            m_useGrid = (singleAxisCut < 1.e5f);
+            const std::size_t w(uq >> 6U);
+            const uint64_t bit(1ULL << (uq & 63U));
+            m_validBits[w] |= bit;
 
-            if ((0U == nP) || !m_useGrid)
-                return;
-
-            m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-            m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-            m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
-
-            const float pad(singleAxisCut + 1.f);
-            for (std::size_t k = 0U; k < nP; ++k)
+            if (m_useGrid)
             {
-                const std::size_t w(k >> 6U);
-                const uint64_t bit(1ULL << (k & 63U));
-                const int xLo(SlabXY(m_minX[k] - pad)), xHi(SlabXY(m_maxX[k] + pad));
-                const int yLo(SlabXY(m_minY[k] - pad)), yHi(SlabXY(m_maxY[k] + pad));
-                const int zLo(SlabZ(m_minZ[k] - pad)), zHi(SlabZ(m_maxZ[k] + pad));
+                const int xLo(SlabXY(m_minX[uq] - m_pad)), xHi(SlabXY(m_maxX[uq] + m_pad));
+                const int yLo(SlabXY(m_minY[uq] - m_pad)), yHi(SlabXY(m_maxY[uq] + m_pad));
+                const int zLo(SlabZ(m_minZ[uq] - m_pad)), zHi(SlabZ(m_maxZ[uq] + m_pad));
 
                 for (int s = xLo; s <= xHi; ++s)
                     m_xSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
@@ -206,6 +203,78 @@ namespace
                     m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
                 for (int s = zLo; s <= zHi; ++s)
                     m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] |= bit;
+            }
+        }
+
+        inline void ClearEntry(const int q)
+        {
+            const std::size_t uq(static_cast<std::size_t>(q));
+            const std::size_t w(uq >> 6U);
+            const uint64_t bit(1ULL << (uq & 63U));
+            if (0ULL == (m_validBits[w] & bit))
+                return;
+
+            const uint64_t clr(~bit);
+            m_validBits[w] &= clr;
+
+            if (m_useGrid)
+            {
+                const int xLo(SlabXY(m_minX[uq] - m_pad)), xHi(SlabXY(m_maxX[uq] + m_pad));
+                const int yLo(SlabXY(m_minY[uq] - m_pad)), yHi(SlabXY(m_maxY[uq] + m_pad));
+                const int zLo(SlabZ(m_minZ[uq] - m_pad)), zHi(SlabZ(m_maxZ[uq] + m_pad));
+
+                for (int s = xLo; s <= xHi; ++s)
+                    m_xSlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+                for (int s = yLo; s <= yHi; ++s)
+                    m_ySlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+                for (int s = zLo; s <= zHi; ++s)
+                    m_zSlabs[static_cast<std::size_t>(s) * m_nWords + w] &= clr;
+            }
+        }
+
+        inline void UpdateEntry(const int q, const bool validP, const FastClusterGeom &g)
+        {
+            this->ClearEntry(q);
+            if (validP)
+                this->SetEntryInternal(q, g);
+        }
+
+        void Init(const int nInit, const std::vector<uint8_t> &alive, const std::vector<uint8_t> &isValidParent,
+            const std::vector<FastClusterGeom> &geoms, const float singleAxisCut)
+        {
+            m_nInit = nInit;
+            const std::size_t un(static_cast<std::size_t>(nInit));
+            m_nWords = (un + 63U) >> 6U;
+            m_useGrid = (singleAxisCut < 1.e5f);
+            m_pad = m_useGrid ? (singleAxisCut + 1.f) : 0.f;
+
+            m_validBits.assign(m_nWords, 0ULL);
+            m_minX.resize(un);
+            m_maxX.resize(un);
+            m_minY.resize(un);
+            m_maxY.resize(un);
+            m_minZ.resize(un);
+            m_maxZ.resize(un);
+            m_cx.resize(un);
+            m_cy.resize(un);
+            m_cz.resize(un);
+            m_rad.resize(un);
+            m_dirX.resize(un);
+            m_dirY.resize(un);
+            m_dirZ.resize(un);
+            m_dirUnit.resize(un);
+
+            if (m_useGrid)
+            {
+                m_xSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+                m_ySlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+                m_zSlabs.assign(static_cast<std::size_t>(N_SLABS) * m_nWords, 0ULL);
+            }
+
+            for (int q = 0; q < nInit; ++q)
+            {
+                if (alive[q] && isValidParent[q])
+                    this->SetEntryInternal(q, geoms[q]);
             }
         }
     };
@@ -217,10 +286,13 @@ namespace
 
         float trackEnergySum(0.f);
         const TrackList &parentTrackList(pParentCluster->GetAssociatedTrackList());
-        pTracks.m_tracks.clear();
-        pTracks.m_tracks.reserve(parentTrackList.size());
+        pTracks.m_extraTracks.clear();
+        const std::size_t nList(parentTrackList.size());
+        if (nList > 1U)
+            pTracks.m_extraTracks.reserve(nList - 1U);
 
-        for (TrackList::const_iterator iter = parentTrackList.begin(), iterEnd = parentTrackList.end(); iter != iterEnd; ++iter)
+        unsigned int idx(0U);
+        for (TrackList::const_iterator iter = parentTrackList.begin(), iterEnd = parentTrackList.end(); iter != iterEnd; ++iter, ++idx)
         {
             const Track *const pTrack(*iter);
             trackEnergySum += pTrack->GetEnergyAtDca();
@@ -229,22 +301,21 @@ namespace
             const CartesianVector &refPt(helix.GetReferencePoint());
             const float phi0Ref(std::atan2(refPt.GetY() - helix.GetYCentre(), refPt.GetX() - helix.GetXCentre()));
             const float momZ(helix.GetMomentum().GetZ());
-            CachedTrackHelix item{
+            CachedTrackHelix item(
                 helix,
                 calPos.GetZ(),
                 phi0Ref,
-                refPt.GetZ(),
                 momZ,
-                helix.GetCharge(),
                 helix.GetPxy(),
-                helix.GetRadius(),
-                helix.GetXCentre(),
-                helix.GetYCentre(),
-                (std::fabs(momZ) < std::numeric_limits<float>::epsilon())
-            };
-            pTracks.m_tracks.push_back(item);
+                (std::fabs(momZ) < std::numeric_limits<float>::epsilon()));
+
+            if (0U == idx)
+                pTracks.m_firstTrack = item;
+            else
+                pTracks.m_extraTracks.push_back(item);
         }
 
+        pTracks.m_nTracks = idx;
         pTracks.m_trackEnergySum = trackEnergySum;
         pTracks.m_ready = true;
     }
@@ -261,13 +332,13 @@ namespace
         if (trk.m_zeroMomZ)
             throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
-        const float refZ(trk.m_refZ);
+        const float refZ(trk.m_tc.m_refZ);
         const float momZ(trk.m_momZ);
-        const float phi0Ref(trk.m_phi0Ref);
-        const float chargePxy(trk.m_charge * trk.m_pxy);
-        const float radius(trk.m_radius);
-        const float xCentre(trk.m_xCentre);
-        const float yCentre(trk.m_yCentre);
+        const float phi0Ref(trk.m_tc.m_phi0Ref);
+        const float chargePxy(trk.m_tc.m_charge * trk.m_pxy);
+        const float radius(trk.m_tc.m_radius);
+        const float xCentre(trk.m_tc.m_xCentre);
+        const float yCentre(trk.m_tc.m_yCentre);
 
         const float genericTimeStart((zStart - refZ) / momZ);
         const float phiStart(phi0Ref - ((chargePxy * genericTimeStart) / radius));
@@ -317,43 +388,45 @@ namespace
         return layerCount;
     }
 
+    inline void EnsureDaughterHelixReady(const FastClusterGeom &dGeom,
+        const ChargedClusterContact::Parameters &params, DaughterHelixState &dState)
+    {
+        if (!dState.m_ready)
+        {
+            dState.m_innerZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
+            dState.m_win.Build(dGeom, params.m_helixComparisonStartOffset, params.m_nHelixComparisonLayers);
+            dState.m_ready = 1U;
+        }
+    }
+
     inline void ClusterHelixComparisonFast(const PseudoLayerPlugin *const pPseudoLayerPlugin,
-        const FastClusterGeom &dGeom, const float daughterInnerZ,
+        const FastClusterGeom &dGeom, DaughterHelixState &dState,
         const FastClusterGeom &pGeom, CachedParentTracks &pTracks, const float bField,
         const ChargedClusterContact::Parameters &params, const float helixActiveCut,
         float &parentTrackEnergy, float &meanDistanceOut, float &closestDistanceOut)
     {
+        EnsureDaughterHelixReady(dGeom, params, dState);
         const Cluster *const pParentCluster(pGeom.m_pCluster);
-        if (!pTracks.m_mipReady)
-        {
-            pTracks.m_mipFraction = pParentCluster->GetMipFraction();
-            pTracks.m_mipReady = true;
-        }
-        const bool passMipFractionCut((pTracks.m_mipFraction - params.m_helixComparisonMipFractionCut) > std::numeric_limits<float>::epsilon());
-
-        const unsigned int startLayer(dGeom.m_innerLayer);
-        const unsigned int endLayer(passMipFractionCut ?
-            std::max(startLayer + params.m_helixComparisonStartOffset, pGeom.m_outerLayer + params.m_helixComparisonStartOffsetMip) :
-            startLayer + params.m_helixComparisonStartOffset);
-
-        const float clusterZPosition(daughterInnerZ);
-        const unsigned int maxOccupiedLayers(passMipFractionCut ? std::numeric_limits<unsigned int>::max() : params.m_nHelixComparisonLayers);
-        const bool distanceCannotFail((startLayer <= endLayer) && !dGeom.m_layers.empty() && (maxOccupiedLayers > 0U));
-
         EnsureParentTracksBuilt(pParentCluster, bField, pTracks);
 
         float bestMeanDist(std::numeric_limits<float>::max());
         float bestClosestDist(std::numeric_limits<float>::max());
 
-        const float dMinX(dGeom.m_minX), dMaxX(dGeom.m_maxX);
-        const float dMinY(dGeom.m_minY), dMaxY(dGeom.m_maxY);
+        const float clusterZPosition(dState.m_innerZ);
+        const float maxAbsTrkZ(std::fabs(clusterZPosition) + params.m_maxTrackClusterDeltaZ);
+        const FastClusterGeom::HelixLayerWindow &dWin(dState.m_win);
 
-        for (std::size_t tIdx = 0U, nT = pTracks.m_tracks.size(); tIdx < nT; ++tIdx)
+        bool windowModeReady(dWin.m_coversAllLayers);
+        bool useDefaultWin(dWin.m_coversAllLayers);
+        unsigned int mipEndLayer(0U);
+
+        const unsigned int nT(pTracks.m_nTracks);
+        for (unsigned int tIdx = 0U; tIdx < nT; ++tIdx)
         {
-            const CachedTrackHelix &trk(pTracks.m_tracks[tIdx]);
+            const CachedTrackHelix &trk((0U == tIdx) ? pTracks.m_firstTrack : pTracks.m_extraTracks[tIdx - 1U]);
             const float trackCalorimeterZPosition(trk.m_calZ);
 
-            if ((std::fabs(trackCalorimeterZPosition) > (std::fabs(clusterZPosition) + params.m_maxTrackClusterDeltaZ)) ||
+            if ((std::fabs(trackCalorimeterZPosition) > maxAbsTrkZ) ||
                 ((trackCalorimeterZPosition * clusterZPosition) < 0.f))
             {
                 continue;
@@ -362,35 +435,37 @@ namespace
             if (trk.m_zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 50.f) >= 0.001f))
                 throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
-            if (distanceCannotFail)
+            if (!windowModeReady)
             {
-                const float curCut = (bestClosestDist < helixActiveCut) ? bestClosestDist : helixActiveCut;
-                const float cutSafe = (curCut * 1.001f) + 1.f;
-                const float xC(trk.m_xCentre);
-                const float yC(trk.m_yCentre);
-                const float rad(trk.m_radius);
-
-                const float dxMin = (xC < dMinX) ? (dMinX - xC) : ((xC > dMaxX) ? (xC - dMaxX) : 0.f);
-                const float dyMin = (yC < dMinY) ? (dMinY - yC) : ((yC > dMaxY) ? (yC - dMaxY) : 0.f);
-                const float outerR(rad + cutSafe);
-                if (((dxMin * dxMin) + (dyMin * dyMin)) > (outerR * outerR))
-                    continue;
-
-                if (rad > cutSafe)
+                if (!pTracks.m_mipReady)
                 {
-                    const float dxMax = std::max(std::fabs(xC - dMinX), std::fabs(xC - dMaxX));
-                    const float dyMax = std::max(std::fabs(yC - dMinY), std::fabs(yC - dMaxY));
-                    const float innerR(rad - cutSafe);
-                    if (((dxMax * dxMax) + (dyMax * dyMax)) < (innerR * innerR))
-                        continue;
+                    pTracks.m_mipFraction = pParentCluster->GetMipFraction();
+                    pTracks.m_mipReady = true;
                 }
+                const bool passMipFractionCut((pTracks.m_mipFraction - params.m_helixComparisonMipFractionCut) > std::numeric_limits<float>::epsilon());
+                if (!passMipFractionCut)
+                {
+                    useDefaultWin = true;
+                }
+                else
+                {
+                    mipEndLayer = std::max(dGeom.m_innerLayer + params.m_helixComparisonStartOffset,
+                        pGeom.m_outerLayer + params.m_helixComparisonStartOffsetMip);
+                    useDefaultWin = (dGeom.m_outerLayer <= mipEndLayer) && dWin.m_coversAllLayers;
+                }
+                windowModeReady = true;
             }
 
+            const float curCut = (bestClosestDist < helixActiveCut) ? bestClosestDist : helixActiveCut;
             float meanDistanceToHelix(std::numeric_limits<float>::max());
             float closestDistanceToHelix(std::numeric_limits<float>::max());
 
-            const StatusCode distStatus(FastClusterGeom::ComputeClusterHelixDistanceFast(dGeom, trk.m_helix,
-                trk.m_phi0Ref, startLayer, endLayer, maxOccupiedLayers, closestDistanceToHelix, meanDistanceToHelix));
+            const StatusCode distStatus = useDefaultWin ?
+                FastClusterGeom::ComputeClusterHelixDistanceWindowFast(dGeom, dWin, trk.m_tc, curCut,
+                    closestDistanceToHelix, meanDistanceToHelix) :
+                FastClusterGeom::ComputeClusterHelixDistanceFastBounded(dGeom, trk.m_tc,
+                    dGeom.m_innerLayer, mipEndLayer, std::numeric_limits<unsigned int>::max(), curCut,
+                    closestDistanceToHelix, meanDistanceToHelix);
 
             if (STATUS_CODE_SUCCESS != distStatus)
             {
@@ -430,7 +505,7 @@ namespace
     };
 
     inline bool EvaluateChargedGates3To5(const Pandora &pandora, const PseudoLayerPlugin *const pPseudoLayerPlugin,
-        const FastClusterGeom &dGeom, uint8_t &hasDaughterZ, float &daughterZ,
+        const FastClusterGeom &dGeom, DaughterHelixState &dState,
         const FastClusterGeom &pGeom, CachedParentTracks &pTracks,
         const float bField, const ChargedClusterContact::Parameters &params,
         const float close1Sq, const float close2Sq, const float maxCut,
@@ -460,16 +535,10 @@ namespace
                         params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
                         coneFraction1, coneFraction2, coneFraction3);
 
-                    if (!hasDaughterZ)
-                    {
-                        daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
-                        hasDaughterZ = 1U;
-                    }
-
                     float parentTrackEnergy(0.f);
                     float meanDistanceToHelix(std::numeric_limits<float>::max());
                     float closestDistanceToHelix(std::numeric_limits<float>::max());
-                    ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
+                    ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, dState, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
                         parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
 
                     outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
@@ -491,7 +560,11 @@ namespace
 
             unsigned int nContactLayers(0U);
             float contactFraction(0.f);
-            FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+            if ((params.m_distanceThreshold > 0.f) &&
+                (((1.5f * dGeom.m_maxCellLengthScale) * params.m_distanceThreshold) >= (gateCuts.m_exactDistCut * 0.9999f)))
+            {
+                FastClusterGeom::ComputeContactDetailsFast(dGeom, pGeom, params.m_distanceThreshold, nContactLayers, contactFraction);
+            }
 
             float coneFraction1(0.f), coneFraction2(0.f), coneFraction3(0.f);
             FastClusterGeom::ComputeThreeConesFast(pandora, dGeom, pGeom,
@@ -506,16 +579,10 @@ namespace
                 checkedWithinMaxCut = true;
             }
 
-            if (!hasDaughterZ)
-            {
-                daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
-                hasDaughterZ = 1U;
-            }
-
             float parentTrackEnergy(0.f);
             float meanDistanceToHelix(std::numeric_limits<float>::max());
             float closestDistanceToHelix(std::numeric_limits<float>::max());
-            ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
+            ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, dState, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
                 parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
 
             const bool passesNonDistCuts =
@@ -572,16 +639,10 @@ namespace
             params.m_coneCosineHalfAngle1, params.m_coneCosineHalfAngle2, params.m_coneCosineHalfAngle3,
             coneFraction1, coneFraction2, coneFraction3);
 
-        if (!hasDaughterZ)
-        {
-            daughterZ = dGeom.m_pCluster->GetCentroid(dGeom.m_innerLayer).GetZ();
-            hasDaughterZ = 1U;
-        }
-
         float parentTrackEnergy(0.f);
         float meanDistanceToHelix(std::numeric_limits<float>::max());
         float closestDistanceToHelix(std::numeric_limits<float>::max());
-        ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, daughterZ, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
+        ClusterHelixComparisonFast(pPseudoLayerPlugin, dGeom, dState, pGeom, pTracks, bField, params, gateCuts.m_helixActiveCut,
             parentTrackEnergy, meanDistanceToHelix, closestDistanceToHelix);
 
         outContact = ChargedClusterContact(dGeom.m_pCluster, pGeom.m_pCluster,
@@ -711,8 +772,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     std::vector<uint8_t> alive(nInit, 1U);
     std::vector<uint8_t> isValidParent(nInit, 0U);
     std::vector<uint8_t> isValidDaughter(nInit, 0U);
-    std::vector<uint8_t> hasDaughterZ(nInit, 0U);
-    std::vector<float> daughterZ(nInit, 0.f);
+    std::vector<DaughterHelixState> dHelixStates(nInit);
     std::vector<uint8_t> hasTrackCompE(nInit, 0U);
     std::vector<float> trackCompE(nInit, 0.f);
     std::vector<uint8_t> hasDaughterProps(nInit, 0U);
@@ -792,17 +852,16 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
     gateCuts.m_canSkipFarHits = (m_contactCutCloseHitFraction1 >= 0.f) && (m_contactCutCloseHitFraction2 >= 0.f);
 
     MfrParentSoATable parentTable;
-    parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
-    bool parentTableDirty(false);
+    parentTable.Init(nInit, alive, isValidParent, geoms, singleAxisCut);
 
-    std::vector<uint64_t> candWords;
+    std::vector<std::vector<int> > daughtersByParent(nInit);
 
     auto evalDaughterFull = [&](const int d, std::vector<FastChargedContact> &outContacts)
     {
         outContacts.clear();
 
-        const std::size_t nP(parentTable.m_cid.size());
-        if (0U == nP)
+        const std::size_t nWords(parentTable.m_nWords);
+        if (0U == nWords)
             return;
 
         const FastClusterGeom &dGeom(geoms[d]);
@@ -814,7 +873,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
         const float dCz(dGeom.m_sphereCentre.GetZ());
         const float dRad(dGeom.m_sphereRadius);
 
-        const int *const pCid(&parentTable.m_cid[0]);
+        const uint64_t *const validBits(&parentTable.m_validBits[0]);
         const float *const pMinX(&parentTable.m_minX[0]);
         const float *const pMaxX(&parentTable.m_maxX[0]);
         const float *const pMinY(&parentTable.m_minY[0]);
@@ -846,7 +905,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
             }
         }
 
-        const std::size_t nWords(parentTable.m_nWords);
         const bool useGrid(parentTable.m_useGrid);
         const int xLo(useGrid ? MfrParentSoATable::SlabXY(dMinX) : 0);
         const int xHi(useGrid ? MfrParentSoATable::SlabXY(dMaxX) : 0);
@@ -865,24 +923,31 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
             uint64_t mask(0ULL);
             if (useGrid)
             {
+                if (0ULL == validBits[w])
+                    continue;
+
                 uint64_t mx(xSlabs[static_cast<std::size_t>(xLo) * nWords + w]);
                 for (int s = xLo + 1; s <= xHi; ++s)
                     mx |= xSlabs[static_cast<std::size_t>(s) * nWords + w];
+                if (0ULL == mx)
+                    continue;
 
                 uint64_t my(ySlabs[static_cast<std::size_t>(yLo) * nWords + w]);
                 for (int s = yLo + 1; s <= yHi; ++s)
                     my |= ySlabs[static_cast<std::size_t>(s) * nWords + w];
+                mx &= my;
+                if (0ULL == mx)
+                    continue;
 
                 uint64_t mz(zSlabs[static_cast<std::size_t>(zLo) * nWords + w]);
                 for (int s = zLo + 1; s <= zHi; ++s)
                     mz |= zSlabs[static_cast<std::size_t>(s) * nWords + w];
 
-                mask = mx & my & mz;
+                mask = mx & mz;
             }
             else
             {
-                const std::size_t rem(nP - (w << 6U));
-                mask = (rem >= 64U) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                mask = validBits[w];
             }
 
             while (0ULL != mask)
@@ -890,6 +955,9 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 const int bit(__builtin_ctzll(mask));
                 mask &= (mask - 1ULL);
                 const std::size_t k((w << 6U) + static_cast<std::size_t>(bit));
+                const int q(static_cast<int>(k));
+                if (q == d)
+                    continue;
 
                 const float az = (dMinZ > pMaxZ[k]) ? (dMinZ - pMaxZ[k]) : ((pMinZ[k] > dMaxZ) ? (pMinZ[k] - dMaxZ) : 0.f);
                 if (az > singleAxisCut)
@@ -909,10 +977,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 if ((aabbDistSq > lowerMaxCutSq) && (std::sqrt(aabbDistSq) > maxCut))
                     continue;
 
-                const int q(pCid[k]);
-                if (q == d)
-                    continue;
-
                 if (dDirUnit && (0U != pDirUnit[k]) &&
                     ((((dDirX * pDirX[k]) + (dDirY * pDirY[k])) + (dDirZ * pDirZ[k])) < minCosSafe))
                 {
@@ -922,12 +986,17 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 const float sdx(dCx - pCx[k]);
                 const float sdy(dCy - pCy[k]);
                 const float sdz(dCz - pCz[k]);
-                const float centreSep(std::sqrt(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz)));
+                const float centreDistSq(((sdx * sdx) + (sdy * sdy)) + (sdz * sdz));
+                const float maxSphereSep((maxCut + dRad) + pRad[k]);
+                if ((maxCut < 1.e18f) && (centreDistSq > (((maxSphereSep * maxSphereSep) * 1.0001f) + 1.e-2f)))
+                    continue;
+
+                const float centreSep(std::sqrt(centreDistSq));
                 if ((centreSep - dRad - pRad[k]) > maxCut)
                     continue;
 
                 bool alreadyPassedCuts(false);
-                if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, hasDaughterZ[d], daughterZ[d],
+                if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, dHelixStates[d],
                         geoms[q], parentTracks[q], bField, m_contactParameters,
                         close1Sq, close2Sq, maxCut, aabbDistSq, centreSep, gateCuts, candidate, alreadyPassedCuts))
                 {
@@ -941,6 +1010,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                         candidate.GetParentTrackEnergy(),
                         this->GetTotalEvidenceForMerge(candidate)
                     });
+                    daughtersByParent[q].push_back(d);
                 }
             }
         }
@@ -1206,12 +1276,6 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 const int last(lastEvalPass[d]);
                 if (0 == last)
                 {
-                    if (parentTableDirty)
-                    {
-                        parentTable.Rebuild(nInit, alive, isValidParent, geoms, singleAxisCut);
-                        parentTableDirty = false;
-                    }
-
                     evalDaughterFull(d, scratchContacts);
                     contactsByDaughter[d].swap(scratchContacts);
                     scoreDaughter(d);
@@ -1243,7 +1307,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                         continue;
 
                     bool alreadyPassedCuts(false);
-                    if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, hasDaughterZ[d], daughterZ[d],
+                    if (!EvaluateChargedGates3To5(pandora, pPseudoLayerPlugin, dGeom, dHelixStates[d],
                             pGeom, parentTracks[q], bField, m_contactParameters,
                             close1Sq, close2Sq, maxCut, aabbDistSq, centreSep, gateCuts, candidate, alreadyPassedCuts))
                     {
@@ -1257,6 +1321,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                             candidate.GetParentTrackEnergy(),
                             this->GetTotalEvidenceForMerge(candidate)
                         });
+                        daughtersByParent[q].push_back(d);
                     }
                 }
 
@@ -1355,37 +1420,51 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
                 }
             }
 
-            for (std::size_t sIdx = 0U, nSD = sortedDaughterCids.size(); sIdx < nSD; ++sIdx)
+            auto collectReverseDaughters = [&](const int targetParentCid)
             {
-                const int d(sortedDaughterCids[sIdx]);
-                if ((d == bestDaughterCid) || !alive[d])
-                    continue;
-
-                const std::vector<FastChargedContact> &cVec(contactsByDaughter[d]);
-                if (cVec.empty())
-                    continue;
-
-                const FastChargedContact *const cPtr(&cVec[0]);
-                const std::size_t nC(cVec.size());
-                for (std::size_t k = 0U; k < nC; ++k)
+                std::vector<int> &rev(daughtersByParent[targetParentCid]);
+                std::size_t writePos(0U);
+                for (std::size_t r = 0U, nR = rev.size(); r < nR; ++r)
                 {
-                    const int pCid(cPtr[k].m_parentCid);
-                    if ((pCid == bestParentCid) || (pCid == bestDaughterCid))
+                    const int d(rev[r]);
+                    if (!alive[d])
+                        continue;
+
+                    const std::vector<FastChargedContact> &cVec(contactsByDaughter[d]);
+                    bool stillHasTarget(false);
+                    for (std::size_t k = 0U, nC = cVec.size(); k < nC; ++k)
                     {
-                        if (affectedStamp[d] != passIdx)
+                        if (cVec[k].m_parentCid >= targetParentCid)
                         {
-                            affectedStamp[d] = passIdx;
-                            affectedCids.push_back(d);
+                            stillHasTarget = (cVec[k].m_parentCid == targetParentCid);
+                            break;
                         }
-                        break;
+                    }
+
+                    if (!stillHasTarget)
+                        continue;
+
+                    if ((writePos == 0U) || (rev[writePos - 1U] != d))
+                        rev[writePos++] = d;
+
+                    if ((d != bestDaughterCid) && isValidDaughter[d] && (affectedStamp[d] != passIdx))
+                    {
+                        affectedStamp[d] = passIdx;
+                        affectedCids.push_back(d);
                     }
                 }
-            }
+                rev.resize(writePos);
+            };
+
+            collectReverseDaughters(bestParentCid);
+            collectReverseDaughters(bestDaughterCid);
+            daughtersByParent[bestDaughterCid].clear();
             std::sort(affectedCids.begin(), affectedCids.end());
 
             contactsByDaughter[bestDaughterCid].clear();
             dHasBest[bestDaughterCid] = 0U;
             alive[bestDaughterCid] = 0U;
+            parentTable.ClearEntry(bestDaughterCid);
             shouldRecalculate = true;
 
             const Cluster *const pBestParentCluster(clusters[bestParentCid]);
@@ -1405,7 +1484,7 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
 
             isValidParent[bestParentCid] = validP ? 1U : 0U;
             isValidDaughter[bestParentCid] = validD ? 1U : 0U;
-            hasDaughterZ[bestParentCid] = 0U;
+            dHelixStates[bestParentCid].m_ready = 0U;
             hasTrackCompE[bestParentCid] = 0U;
             hasDaughterProps[bestParentCid] = 0U;
             parentTracks[bestParentCid].m_mipReady = false;
@@ -1430,9 +1509,9 @@ StatusCode MainFragmentRemovalAlgorithm::Run()
             if (validP || validD)
                 geoms[bestParentCid].Build(pBestParentCluster);
 
+            parentTable.UpdateEntry(bestParentCid, validP, geoms[bestParentCid]);
             lastModifiedPass[bestParentCid] = passIdx;
             lastEvalPass[bestParentCid] = 0;
-            parentTableDirty = true;
 
             std::vector<int>::iterator modPos = std::lower_bound(modifiedCids.begin(), modifiedCids.end(), bestParentCid);
             if ((modifiedCids.end() == modPos) || (*modPos != bestParentCid))

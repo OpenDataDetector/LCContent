@@ -10,8 +10,6 @@
 
 #include "Pandora/Algorithm.h"
 
-#include "LCUtility/KDTreeLinkerAlgoT.h"
-
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,13 +34,37 @@ public:
     ~SoftClusterMergingAlgorithm();
 
 private:
-    typedef KDTreeLinkerAlgo<uint32_t, 3> HitIndexKDTree3D;
-    typedef KDTreeNodeInfoT<uint32_t, 3> HitIndexKDNode3D;
-
     struct InputClusterEntry
     {
         const pandora::Cluster *pCluster;
         uint8_t                 listIdx;
+    };
+
+    struct alignas(16) BuildHit
+    {
+        float       x;
+        float       y;
+        float       z;
+        uint32_t    hitIdx;
+    };
+
+    struct alignas(32) SoftBVHNode
+    {
+        float       minX;
+        float       minY;
+        float       minZ;
+        uint32_t    leftOrStart;
+        float       maxX;
+        float       maxY;
+        float       maxZ;
+        uint32_t    count;
+    };
+
+    struct CandLeaf
+    {
+        uint32_t    nodeIdx;
+        int32_t     knownParent;
+        float       centerDistSq;
     };
 
     pandora::StatusCode Run();
@@ -52,6 +74,8 @@ private:
     bool CanNeverBeSoftInFuture(const pandora::Cluster *const pCluster) const;
     bool CanMergeSoftCluster(const pandora::Cluster *const pDaughterCluster, const float closestDistance, const bool isOuterFine) const;
     float GetMaxAcceptableDistance(const pandora::Cluster *const pDaughterCluster, const float distanceCut) const;
+
+    void BuildBVH(const uint32_t nNodes, const float rootMin[3], const float rootMax[3]);
 
     uint32_t FindRootCluster(const uint32_t p);
     void UniteClusters(const uint32_t p, const uint32_t q);
@@ -72,8 +96,16 @@ private:
     std::vector<uint32_t>                   m_hitToOrigCluster;
     std::vector<uint32_t>                   m_hitPseudoLayer;
     std::vector<std::vector<uint32_t> >     m_clusterHitIndices;
-    std::vector<HitIndexKDNode3D>           m_hitNodes;
-    HitIndexKDTree3D                        m_hitsKdTree3D;
+    std::vector<BuildHit>                   m_buildHits;
+    std::vector<SoftBVHNode>                m_bvhNodes;
+    std::vector<int32_t>                    m_bvhUniformCluster;
+    std::vector<uint32_t>                   m_bvhInternalOrder;
+    std::vector<float>                      m_bvhX;
+    std::vector<float>                      m_bvhY;
+    std::vector<float>                      m_bvhZ;
+    std::vector<uint32_t>                   m_bvhHitIdx;
+    std::vector<uint32_t>                   m_bvhOrigCluster;
+    std::vector<CandLeaf>                   m_candLeaves;
     std::vector<float>                      m_firstSearchRadius;
     std::vector<uint64_t>                   m_softGridRaw;
     std::vector<uint64_t>                   m_softGridTmp;
