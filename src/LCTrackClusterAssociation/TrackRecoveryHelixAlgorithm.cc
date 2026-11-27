@@ -84,6 +84,7 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
         unsigned int        innerLayer;
         float               clusterZ;
         float               trackCompE;
+        bool                hasTrackCompE;
         FastClusterGeom     geom;
     };
 
@@ -100,7 +101,10 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
         cc.pCluster = pCluster;
         cc.innerLayer = pCluster->GetInnerPseudoLayer();
         cc.clusterZ = pCluster->GetCentroid(cc.innerLayer).GetZ();
-        cc.trackCompE = pCluster->GetTrackComparisonEnergy(pandora);
+        // The track comparison energy is read on first use below, where the reference reads it: the call fills the
+        // Cluster energy-correction cache, which is not reset when a track is associated later.
+        cc.trackCompE = 0.f;
+        cc.hasTrackCompE = false;
         cc.geom.Build(pCluster, false);
         candClusters.push_back(std::move(cc));
     }
@@ -142,7 +146,7 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
 
         for (size_t ci = 0, ciEnd = candClusters.size(); ci < ciEnd; ++ci)
         {
-            const CandCluster &cc(candClusters[ci]);
+            CandCluster &cc(candClusters[ci]);
             const Cluster *const pCluster(cc.pCluster);
             const unsigned int innerLayer(cc.innerLayer);
             const float clusterZPosition(cc.clusterZ);
@@ -154,6 +158,11 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
             }
 
             // Check consistency of track momentum and cluster energy
+            if (!cc.hasTrackCompE)
+            {
+                cc.trackCompE = pCluster->GetTrackComparisonEnergy(pandora);
+                cc.hasTrackCompE = true;
+            }
             const float chi(ReclusterHelper::GetTrackClusterCompatibility(pandora, cc.trackCompE, trackEnergy));
             if (std::fabs(chi) > m_maxAbsoluteTrackClusterChi)
                 continue;

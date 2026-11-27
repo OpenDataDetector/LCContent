@@ -63,6 +63,20 @@ StatusCode TrackRecoveryAlgorithm::Run()
 
     std::sort(trackVector.begin(), trackVector.end(), PointerLessThan<Track>());
 
+    // For its first usable track the reference loops over every cluster without tracks and reads its track comparison
+    // energy. That fills the Cluster energy-correction cache at a moment when the cluster has no track, and the cache is
+    // not reset when a track is associated later. Reproduce those fills before any spatial pruning.
+    if (!(trackVector.front()->GetEnergyAtDca() < std::numeric_limits<float>::epsilon()) &&
+        !(PandoraContentApi::GetSettings(*this)->GetHadronicEnergyResolution() < std::numeric_limits<float>::epsilon()))
+    {
+        for (ClusterList::const_iterator iterC = pClusterList->begin(), iterCEnd = pClusterList->end(); iterC != iterCEnd; ++iterC)
+        {
+            const Cluster *const pCluster(*iterC);
+            if (pCluster->GetAssociatedTrackList().empty() && (0 != pCluster->GetNCaloHits()))
+                (void) pCluster->GetTrackComparisonEnergy(this->GetPandora());
+        }
+    }
+
     struct CandCluster
     {
         const Cluster  *pCluster;

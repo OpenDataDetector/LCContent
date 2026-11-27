@@ -888,7 +888,9 @@ StatusCode NeutralFragmentRemovalAlgorithm::Run()
                 pBestDaughterCluster));
 
             const bool wasValidD(0U != isValidDaughter[bestParentCid]);
-            const bool hasTracks(!pBestParentCluster->GetAssociatedTrackList().empty());
+            // No further pass follows the merge of the last allowed pass: the reference then never evaluates the photon id
+            // of the enlarged parent, so its cache must stay empty here too.
+            const bool hasTracks((nPasses >= m_nMaxPasses) || !pBestParentCluster->GetAssociatedTrackList().empty());
             const bool validP(!hasTracks && !pBestParentCluster->PassPhotonId(pandora));
             const unsigned int nHitsP(pBestParentCluster->GetNCaloHits());
             const bool validD(!hasTracks &&

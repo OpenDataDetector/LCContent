@@ -51,7 +51,15 @@ StatusCode ConeBasedMergingAlgorithm::Run()
     const ClusterList *pCurrentClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pCurrentClusterList));
     if (pCurrentClusterList->size() < 2u)
+    {
+        // The reference still calls CanMergeCluster (which fills the Cluster photon-id cache) for a lone cluster
+        for (ClusterList::const_iterator iter = pCurrentClusterList->begin(), iterEnd = pCurrentClusterList->end(); iter != iterEnd; ++iter)
+        {
+            if ((*iter)->GetNCaloHits() >= m_minHitsInCluster)
+                (void) ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms);
+        }
         return STATUS_CODE_SUCCESS;
+    }
 
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, this->PrepareClustersFast());
 

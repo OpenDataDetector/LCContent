@@ -113,7 +113,15 @@ StatusCode ShowerMipMerging4Algorithm::Run()
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
     if (pClusterList->size() < 2u)
+    {
+        // The reference still calls CanMergeCluster (which fills the Cluster photon-id cache) for a lone daughter candidate
+        for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
+        {
+            if ((*iter)->GetNCaloHits() >= m_minCaloHitsPerDaughterCluster)
+                (void) ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms);
+        }
         return STATUS_CODE_SUCCESS;
+    }
 
     m_clusterVector.assign(pClusterList->begin(), pClusterList->end());
     std::sort(m_clusterVector.begin(), m_clusterVector.end(), SortingHelper::SortClustersByInnerLayer);
