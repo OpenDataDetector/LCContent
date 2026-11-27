@@ -324,7 +324,7 @@ namespace
         const CachedTrackHelix &trk, const float zEnd, const unsigned int maxLayersCrossed)
     {
         const float zStart(trk.m_calZ);
-        const float deltaZ((zEnd - zStart) / 50.f);
+        const float deltaZ((zEnd - zStart) / 100.f);
 
         if (std::fabs(deltaZ) < 0.001f)
             return 0U;
@@ -432,7 +432,7 @@ namespace
                 continue;
             }
 
-            if (trk.m_zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 50.f) >= 0.001f))
+            if (trk.m_zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 100.f) >= 0.001f))
                 throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
             if (!windowModeReady)

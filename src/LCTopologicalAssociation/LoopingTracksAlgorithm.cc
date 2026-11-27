@@ -160,7 +160,7 @@ StatusCode LoopingTracksAlgorithm::Run()
             continue;
         if ((nHits < m_minHitsInCluster) || (pCluster->GetOrderedCaloHitList().size() < m_minOccupiedLayersInCluster))
         {
-            (void) pCluster->GetInnerLayerHitType();
+            (void) pCluster->PassPhotonId(this->GetPandora()); // as CanMergeCluster in the reference: fills the photon-id cache
             continue;
         }
         m_clusterVector.push_back(pCluster);
@@ -169,7 +169,7 @@ StatusCode LoopingTracksAlgorithm::Run()
     if (m_clusterVector.size() < 2u)
     {
         if (1u == m_clusterVector.size())
-            (void) m_clusterVector[0]->GetInnerLayerHitType();
+            (void) m_clusterVector[0]->PassPhotonId(this->GetPandora()); // as CanMergeCluster in the reference: fills the photon-id cache
         return STATUS_CODE_SUCCESS;
     }
 

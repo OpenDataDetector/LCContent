@@ -82,6 +82,8 @@ StatusCode ConeBasedMergingAlgorithm::Run()
     const Pandora &pandora(this->GetPandora());
     const size_t nParents(m_parents.size());
 
+    std::vector<size_t> pendingParentRefresh;
+
     for (size_t dRev = nDaughters; dRev > 0u; --dRev)
     {
         const size_t dIdx(dRev - 1u);
@@ -92,6 +94,29 @@ StatusCode ConeBasedMergingAlgorithm::Run()
 
         if (!ClusterHelper::CanMergeCluster(pandora, pDaughterCluster, m_canMergeMinMipFraction, m_canMergeMaxRms))
             continue;
+
+        // Refresh parents enlarged by earlier merges (mipFitResult stays constant just as in parentFitResultMap). The
+        // CanMergeCluster call fills the Cluster photon-id cache, so it is made here, where the reference makes it.
+        if (!pendingParentRefresh.empty())
+        {
+            for (size_t pendIdx = 0u, nPend = pendingParentRefresh.size(); pendIdx < nPend; ++pendIdx)
+            {
+                ParentConeEntry &pendPe(m_parents[pendingParentRefresh[pendIdx]]);
+                if (0u == pendPe.alive)
+                    continue;
+
+                const Cluster *const pPendCluster(pendPe.pCluster);
+                pendPe.canMerge = ClusterHelper::CanMergeCluster(pandora, pPendCluster, m_canMergeMinMipFraction, m_canMergeMaxRms) ? 1u : 0u;
+                if (0u != pendPe.canMerge)
+                {
+                    pendPe.showerStartLayer = pPendCluster->GetShowerStartLayer(pandora);
+                    pendPe.innerCentroid = pPendCluster->GetCentroid(pPendCluster->GetInnerPseudoLayer());
+                    pendPe.noTracks = pPendCluster->GetAssociatedTrackList().empty() ? 1u : 0u;
+                    pendPe.coneReady = 0u;
+                }
+            }
+            pendingParentRefresh.clear();
+        }
 
         int bestParentIdx(-1);
         float bestParentClusterEnergy(0.f);
@@ -188,15 +213,9 @@ StatusCode ConeBasedMergingAlgorithm::Run()
 
         PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::MergeAndDeleteClusters(*this, pBestParentCluster, pDaughterCluster));
 
-        // Refresh dynamic properties of enlarged parent (mipFitResult stays constant just as in parentFitResultMap)
-        bestPe.canMerge = ClusterHelper::CanMergeCluster(pandora, pBestParentCluster, m_canMergeMinMipFraction, m_canMergeMaxRms) ? 1u : 0u;
-        if (0u != bestPe.canMerge)
-        {
-            bestPe.showerStartLayer = pBestParentCluster->GetShowerStartLayer(pandora);
-            bestPe.innerCentroid = pBestParentCluster->GetCentroid(pBestParentCluster->GetInnerPseudoLayer());
-            bestPe.noTracks = pBestParentCluster->GetAssociatedTrackList().empty() ? 1u : 0u;
-            bestPe.coneReady = 0u;
-        }
+        // The dynamic properties of the enlarged parent are refreshed when the next daughter reaches the parent loop (see
+        // above): the reference calls CanMergeCluster for it there and nowhere earlier.
+        pendingParentRefresh.push_back(static_cast<size_t>(bestParentIdx));
 
         // If pBestParentCluster also sits earlier in m_daughterVector, invalidate its cached sphere
         for (size_t k = 0u; k < dIdx; ++k)

@@ -259,6 +259,15 @@ StatusCode SoftClusterMergingAlgorithm::Run()
             PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::RunDaughterAlgorithm(*this, m_trackClusterAssociationAlgName));
         }
 
+        // Reference behaviour: IsSoftCluster evaluates PassPhotonId for every cluster with hits and without tracks, and the
+        // Cluster caches that result until its hits change (track association changes do not reset it).
+        for (ClusterList::const_iterator iter = pSingleClusterList->begin(), iterEnd = pSingleClusterList->end(); iter != iterEnd; ++iter)
+        {
+            const Cluster *const pCluster(*iter);
+            if ((pCluster->GetNCaloHits() > 0u) && pCluster->GetAssociatedTrackList().empty())
+                (void) pCluster->PassPhotonId(this->GetPandora());
+        }
+
         if (pSingleClusterList->size() < 2u)
             return STATUS_CODE_SUCCESS;
 
@@ -299,6 +308,12 @@ StatusCode SoftClusterMergingAlgorithm::Run()
     else
     {
         this->CollectInputClusters(m_inputEntries, m_listNames);
+        for (size_t i = 0u, iEnd = m_inputEntries.size(); i < iEnd; ++i)
+        {
+            const Cluster *const pCluster(m_inputEntries[i].pCluster);
+            if ((pCluster->GetNCaloHits() > 0u) && pCluster->GetAssociatedTrackList().empty())
+                (void) pCluster->PassPhotonId(this->GetPandora());
+        }
         if (m_inputEntries.size() < 2u)
             return STATUS_CODE_SUCCESS;
 
@@ -726,8 +741,18 @@ StatusCode SoftClusterMergingAlgorithm::Run()
     const __m128 vZero4(_mm_setzero_ps());
     const __m256i vAllOnes256(_mm256_set1_epi32(-1));
 
+    std::vector<uint8_t> photonIdPending(nClusters, 0u);
+
     for (unsigned int index = 0; index < nClusters; ++index)
     {
+        // A cluster enlarged by an earlier merge has an empty photon-id cache; the reference fills it at the cluster's own turn
+        if (0u != photonIdPending[index])
+        {
+            const Cluster *const pPendingCluster(m_clusterVector[index]);
+            if ((pPendingCluster->GetNCaloHits() > 0u) && pPendingCluster->GetAssociatedTrackList().empty())
+                (void) pPendingCluster->PassPhotonId(this->GetPandora());
+        }
+
         if (0u != m_canNeverBeSoft[index])
             continue;
 
@@ -1295,6 +1320,8 @@ StatusCode SoftClusterMergingAlgorithm::Run()
                 }
 
                 this->UniteClusters(index, static_cast<uint32_t>(bestParentIndex));
+                if (bestParentIndex > static_cast<int>(index))
+                    photonIdPending[static_cast<size_t>(bestParentIndex)] = 1u;
 
                 const float updatedHadEnergy(pParentCluster->GetHadronicEnergy());
                 m_clusterHadEnergy[parentSlot] = updatedHadEnergy;

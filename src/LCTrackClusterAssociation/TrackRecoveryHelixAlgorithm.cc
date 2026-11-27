@@ -158,7 +158,7 @@ StatusCode TrackRecoveryHelixAlgorithm::GetTrackAssociationInfoMap(TrackAssociat
             if (std::fabs(chi) > m_maxAbsoluteTrackClusterChi)
                 continue;
 
-            if (zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 50.f) >= 0.001f))
+            if (zeroMomZ && (std::fabs((clusterZPosition - trackCalorimeterZPosition) / 100.f) >= 0.001f))
                 throw StatusCodeException(STATUS_CODE_NOT_FOUND);
 
             const FastClusterGeom &dGeom(cc.geom);

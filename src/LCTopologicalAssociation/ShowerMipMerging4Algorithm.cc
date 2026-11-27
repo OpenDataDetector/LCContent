@@ -163,7 +163,16 @@ StatusCode ShowerMipMerging4Algorithm::Run()
     }
 
     if (m_parentEntries.empty())
+    {
+        // No parent candidate: the reference still calls CanMergeCluster for every daughter candidate, which fills the
+        // Cluster photon-id cache.
+        for (size_t k = 0; k < nClusters; ++k)
+        {
+            if (m_nHitsVec[k] >= m_minCaloHitsPerDaughterCluster)
+                (void) ClusterHelper::CanMergeCluster(this->GetPandora(), m_clusterVector[k], m_canMergeMinMipFraction, m_canMergeMaxRms);
+        }
         return STATUS_CODE_SUCCESS;
+    }
 
     const size_t nParentCands(m_parentEntries.size());
     const float ratioCut(m_maxProjectionDistanceRatio);

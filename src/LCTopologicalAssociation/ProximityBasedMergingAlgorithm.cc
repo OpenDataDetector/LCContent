@@ -621,6 +621,11 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
     const ClusterList *pClusterList = NULL;
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pClusterList));
 
+    // The reference implementation calls CanMergeCluster for every cluster of the list before anything else. That call
+    // fills the Cluster photon-id cache, which is not reset when track associations change later, so it must not be skipped.
+    for (ClusterList::const_iterator iter = pClusterList->begin(), iterEnd = pClusterList->end(); iter != iterEnd; ++iter)
+        (void)ClusterHelper::CanMergeCluster(this->GetPandora(), *iter, m_canMergeMinMipFraction, m_canMergeMaxRms);
+
     if (pClusterList->size() < 2u)
         return STATUS_CODE_SUCCESS;
 
@@ -784,6 +789,8 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         }
     }
 
+    std::vector<std::size_t> pendingCanMerge;
+
     for (int i = static_cast<int>(nClusters) - 1; i >= 0; --i)
     {
         ClusterMergeInfo &dInfo(m_infos[static_cast<size_t>(i)]);
@@ -798,6 +805,19 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             if (useSpatialIndex)
                 m_spatialIndex.RemoveCluster(static_cast<size_t>(i));
             continue;
+        }
+
+        // The reference parent loop of this daughter calls CanMergeCluster for every remaining cluster, so clusters enlarged
+        // by an earlier merge get their photon-id cache filled here, and only here.
+        if (!pendingCanMerge.empty())
+        {
+            for (std::size_t pendIdx = 0u, nPend = pendingCanMerge.size(); pendIdx < nPend; ++pendIdx)
+            {
+                ClusterMergeInfo &pendInfo(m_infos[pendingCanMerge[pendIdx]]);
+                if ((NULL != pendInfo.pCluster) && (0u == pendInfo.canMergeState))
+                    (void)this->EnsureCanMerge(pendInfo);
+            }
+            pendingCanMerge.clear();
         }
 
         const unsigned int daughterInnerLayer(dInfo.innerLayer);
@@ -1270,8 +1290,9 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
             if (useSpatialIndex)
                 m_spatialIndex.RemoveCluster(static_cast<size_t>(i));
 
-            // Lazily defer post-merge CanMergeCluster (PassPhotonId / PerformLinearFit) until bestPInfo beats minGenericDistance
+            // CanMergeCluster of the enlarged parent is evaluated when the next daughter reaches its parent loop (see above)
             bestPInfo = ClusterMergeInfo(pBestParentCluster, hadronicEnergyResolution, 0u);
+            pendingCanMerge.push_back(static_cast<std::size_t>(bestParentIdx));
             if (hadBothSwept)
             {
                 bestPInfo.uMinX = mergedUMinX; bestPInfo.uMaxX = mergedUMaxX;
@@ -1314,14 +1335,8 @@ StatusCode ProximityBasedMergingAlgorithm::Run()
         }
     }
 
-    // Flush deferred CanMergeCluster (PassPhotonId cache) on final merged clusters so downstream algorithms
-    // see identical Cluster mutable cache state even if AddTrackAssociation later modifies track lists
-    for (size_t k = 0; k < nClusters; ++k)
-    {
-        ClusterMergeInfo &ci(m_infos[k]);
-        if ((NULL != ci.pCluster) && (0u == ci.canMergeState))
-            (void)ClusterHelper::CanMergeCluster(this->GetPandora(), ci.pCluster, m_canMergeMinMipFraction, m_canMergeMaxRms);
-    }
+    // Clusters enlarged after the last daughter that reached its parent loop keep an empty photon-id cache, as in the
+    // reference implementation: no flush here.
 
     return STATUS_CODE_SUCCESS;
 }
